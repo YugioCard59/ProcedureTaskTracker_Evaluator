@@ -3,7 +3,9 @@
 Provides continuous speech-to-text evaluation for nursing procedure assessments.
 Features bottom-positioned metadata accordions, anonymized feedback, and robust segment parsing.
 """
-#To run: python skills_engine.py -c "Safety_Measures_All_Skills.json"
+# To run:
+#   python skills_engine.py -c configs/Safety_Measures_All_Skills_doc_1.json
+#   python skills_engine.py -c Safety_Measures_All_Skills_doc_1.json
 
 import argparse
 from dataclasses import dataclass
@@ -21,15 +23,6 @@ import zipfile
 
 import numpy as np
 import sounddevice as sd
-import torch
-import whisper
-
-try:
-    from silero_vad import load_silero_vad
-
-    HAS_SILERO = True
-except ImportError:
-    HAS_SILERO = False
 
 
 NURSING_INITIAL_PROMPT = (
@@ -111,7 +104,7 @@ def extract_normalized_steps(config_data: Any) -> Tuple[Dict[str, str], List[Dic
 
     elif isinstance(config_data, list):
 
-        def flatten(item):
+        def flatten(item: Any) -> None:
             if isinstance(item, list):
                 for sub in item:
                     flatten(sub)
@@ -124,6 +117,35 @@ def extract_normalized_steps(config_data: Any) -> Tuple[Dict[str, str], List[Dic
         flatten(config_data)
 
     return metadata, extracted_steps
+
+
+def validate_no_empty_keywords(procedure_steps: List[Dict[str, Any]]) -> None:
+    """Raises a ValueError if any step contains an empty keyword group (e.g., L1: [])."""
+    for idx, step in enumerate(procedure_steps):
+        step_num = step.get("step_id") or step.get("step_num") or (idx + 1)
+        keywords_field = step.get("keywords") or step.get("levels") or {}
+
+        if isinstance(keywords_field, dict):
+            if not keywords_field:
+                raise ValueError(
+                    f"Validation Error! Step {step_num} contains no keyword groups."
+                )
+            for level_name, kw_group in keywords_field.items():
+                if not kw_group or (isinstance(kw_group, list) and len(kw_group) == 0):
+                    raise ValueError(
+                        f"Validation Error! Step {step_num} has an empty keyword group "
+                        f"('{level_name}: []'). Keyword lists cannot be empty."
+                    )
+        elif isinstance(keywords_field, list):
+            if len(keywords_field) == 0:
+                raise ValueError(
+                    f"Validation Error! Step {step_num} has an empty keyword list []. "
+                    f"Keyword lists cannot be empty."
+                )
+        else:
+            raise ValueError(
+                f"Validation Error! Step {step_num} has an invalid or missing keywords format."
+            )
 
 
 def format_rationale_html(raw_rationale: str) -> str:
@@ -141,7 +163,9 @@ def format_rationale_html(raw_rationale: str) -> str:
 
         escaped = html.escape(clean_item)
 
-        highlight_pattern = r"(\b(?:NCSBN[^\n→–—]*|CDC[^\n→–—]*|The Joint Commission[^\n→–—]*|CLSI[^\n→–—]*)\b)"
+        highlight_pattern = (
+            r"(\b(?:NCSBN[^\n→–—]*|CDC[^\n→–—]*|The Joint Commission[^\n→–—]*|CLSI[^\n→–—]*)\b)"
+        )
         escaped = re.sub(
             highlight_pattern,
             r'<span class="citation-tag">\1</span>',
@@ -173,6 +197,10 @@ class VADAudioTranscriber:
         model_size: str = "base",
         max_buffer_seconds: float = 12.0,
     ) -> None:
+        import torch
+        import whisper
+
+        self._torch = torch
         self.sample_rate = sample_rate
         self.silence_duration_ms = silence_duration_ms
         self.initial_prompt = initial_prompt
@@ -188,14 +216,15 @@ class VADAudioTranscriber:
 
         print("⏳ Initializing VAD engine...")
         self.vad_model = None
-        if HAS_SILERO:
-            try:
-                self.vad_model = load_silero_vad()
-                print("✅ Silero VAD loaded successfully.")
-            except Exception as err:
-                print(f"⚠️ Local VAD load failed ({err}). Falling back to RMS energy mode.")
-        else:
-            print("ℹ️ Silero VAD not found. Using RMS energy-based activity detection.")
+        try:
+            from silero_vad import load_silero_vad
+
+            self.vad_model = load_silero_vad()
+            print("✅ Silero VAD loaded successfully.")
+        except ImportError:
+            print("ℹ️ Silero VAD not installed. Using RMS energy-based activity detection.")
+        except Exception as err:
+            print(f"⚠️ Local VAD load failed ({err}). Falling back to RMS energy mode.")
 
         print(f"⏳ Loading local Whisper model ('{model_size}')...")
         self.whisper_model = whisper.load_model(model_size)
@@ -236,7 +265,7 @@ class VADAudioTranscriber:
     def _is_speech(self, audio_chunk: np.ndarray) -> bool:
         if self.vad_model is not None:
             try:
-                tensor_chunk = torch.from_numpy(audio_chunk)
+                tensor_chunk = self._torch.from_numpy(audio_chunk)
                 speech_prob = self.vad_model(tensor_chunk, self.sample_rate).item()
                 return speech_prob > 0.5
             except Exception:
@@ -331,7 +360,7 @@ class ProcedureStepEvaluator:
         self.audit_results: List[Dict[str, Any]] = []
 
     def process_pass_two(self, transcript_buffer: List[UtteranceEntry]) -> None:
-        """Splits transcript strictly by 'NEXT' keywords and evaluates each step strictly against its segment."""
+        """Splits transcript strictly by 'NEXT' keywords and evaluates each step against its segment."""
         if not transcript_buffer:
             self._mark_all_skipped(fallback_time=datetime.now().strftime("%H:%M:%S"))
             return
@@ -393,7 +422,7 @@ class ProcedureStepEvaluator:
             })
 
     def _evaluate_rubric_levels(self, step_config: Dict[str, Any], text: str) -> Dict[str, str]:
-        """Evaluates step and produces secure, anonymized feedback showing sample example phrases without exposing levels."""
+        """Evaluates step and produces anonymized feedback showing sample phrases without exposing levels."""
         clean_spoken = clean_text_for_matching(text)
         keywords_field = step_config.get("keywords") or step_config.get("levels") or {}
 
@@ -465,7 +494,7 @@ class ProcedureStepEvaluator:
 
 
 class ReportGenerator:
-    """Generates clean HTML reports in system temporary storage with bottom-placed accordions and optimized layout."""
+    """Generates clean HTML reports in system temporary storage with bottom-placed accordions."""
 
     @staticmethod
     def generate_annotated_html_report(
@@ -559,8 +588,7 @@ class ReportGenerator:
         }}
         .header h1 {{ margin: 0 0 6px 0; color: #0f172a; font-size: 1.8rem; }}
         .meta-info {{ color: #64748b; font-size: 0.9rem; }}
-        
-        /* Accordion Styling (Moved to Bottom) */
+
         .accordion-group {{
             display: flex;
             flex-direction: column;
@@ -612,7 +640,7 @@ class ReportGenerator:
             text-transform: uppercase;
             letter-spacing: 0.05em;
         }}
-        
+
         .progress-bar-container {{
             background: #e2e8f0;
             border-radius: 8px;
@@ -626,11 +654,11 @@ class ReportGenerator:
         .bar-order {{ background-color: #f59e0b; width: {ooo_pct}%; }}
         .bar-incomplete {{ background-color: #ef4444; width: {inc_pct}%; }}
         .bar-skipped {{ background-color: #94a3b8; width: {skip_pct}%; }}
-        
+
         table {{ width: 100%; border-collapse: collapse; margin-top: 16px; table-layout: fixed; }}
         th, td {{ padding: 12px 14px; text-align: left; border-bottom: 1px solid #e2e8f0; vertical-align: top; font-size: 0.88rem; }}
         th {{ background-color: #f8fafc; color: #475569; font-weight: 600; text-transform: uppercase; font-size: 0.75rem; letter-spacing: 0.05em; }}
-        
+
         th:nth-child(1) {{ width: 7%; }}
         th:nth-child(2) {{ width: 20%; }}
         th:nth-child(3) {{ width: 42%; }}
@@ -642,7 +670,7 @@ class ReportGenerator:
         .rationale-cell {{ color: #334155; line-height: 1.6; word-wrap: break-word; }}
         .rationale-item {{ margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px dashed #f1f5f9; }}
         .rationale-item:last-child {{ margin-bottom: 0; border-bottom: none; }}
-        
+
         .citation-tag {{
             background-color: #eff6ff;
             color: #1d4ed8;
@@ -724,7 +752,6 @@ class ReportGenerator:
             </tbody>
         </table>
 
-        <!-- Collapsible Procedure Details (Moved to Bottom) -->
         <div class="accordion-group">
             <details>
                 <summary>▶ Procedure Summary</summary>
@@ -761,29 +788,51 @@ class ReportGenerator:
         html_report_path: Path,
         transcript_buffer: List[UtteranceEntry],
         audit_results: List[Dict[str, Any]],
-    ) -> Path:
-        """Generates a log ZIP archive containing report, raw text, and audit json."""
+    ) -> Optional[Path]:
+        """Generates a validated log ZIP archive in ../Troubleshooting."""
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         zip_filename = f"skills_assessment_logs_{timestamp_str}.zip"
-        troubleshooting_dir = Path.cwd() / "Troubleshooting"
+        troubleshooting_dir = (Path.cwd().resolve().parent / "Troubleshooting").resolve()
+
+        try:
+            troubleshooting_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            raise RuntimeError(
+                f"Troubleshooting Folder Error! Could not create directory at "
+                f"'{troubleshooting_dir}': {err}"
+            ) from err
+
         zip_path = troubleshooting_dir / zip_filename
+        print(f"📦 Building log archive at: {zip_path}...")
 
-        print(f"📦 Building log archive: {zip_path.name}...")
+        try:
+            if not html_report_path or not html_report_path.exists():
+                raise FileNotFoundError(
+                    f"HTML Report Missing! Expected report at '{html_report_path}' before zipping."
+                )
 
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-            if html_report_path.exists():
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
                 zipf.write(html_report_path, arcname=html_report_path.name)
 
-            transcript_text = "\n".join(
-                f"[{entry.timestamp}] {entry.text}" for entry in transcript_buffer
-            )
-            zipf.writestr("raw_transcript.txt", transcript_text)
+                transcript_text = "\n".join(
+                    f"[{entry.timestamp}] {entry.text}" for entry in transcript_buffer
+                )
+                zipf.writestr("raw_transcript.txt", transcript_text or "No speech recorded.")
 
-            json_data = json.dumps(audit_results, indent=2)
-            zipf.writestr("evaluation_audit.json", json_data)
+                json_data = json.dumps(audit_results, indent=2)
+                zipf.writestr("evaluation_audit.json", json_data)
 
-        print(f"✅ ZIP log archive successfully created: {zip_path}\n")
-        return zip_path
+            if not zip_path.exists() or zip_path.stat().st_size == 0:
+                raise IOError(
+                    f"ZIP Archive Verification Failed! '{zip_path}' is missing or 0 bytes."
+                )
+
+            print(f"✅ ZIP log archive successfully created: {zip_path}\n")
+            return zip_path
+
+        except (OSError, zipfile.BadZipFile, TypeError, FileNotFoundError) as err:
+            print(f"❌ [TROUBLESHOOTING ZIP ERROR] Failed to process troubleshooting file: {err}")
+            raise
 
 
 class SkillsAssessmentEngine:
@@ -908,11 +957,14 @@ class SkillsAssessmentEngine:
             )
 
             if enable_zip_export:
-                ReportGenerator.create_zip_log(
-                    html_report_path=report_path,
-                    transcript_buffer=transcript_buffer,
-                    audit_results=step_evaluator.audit_results,
-                )
+                try:
+                    ReportGenerator.create_zip_log(
+                        html_report_path=report_path,
+                        transcript_buffer=transcript_buffer,
+                        audit_results=step_evaluator.audit_results,
+                    )
+                except Exception as zip_err:
+                    print(f"⚠️ Could not save Troubleshooting ZIP archive: {zip_err}")
 
 
 SAMPLE_RUBRIC_CONFIG = {
@@ -939,40 +991,86 @@ SAMPLE_RUBRIC_CONFIG = {
     ],
 }
 
+
+def resolve_config_path(target_config: str) -> Optional[Path]:
+    """Finds a JSON configuration file in CWD, script directory, or subdirectories."""
+    cleaned_arg = target_config.strip().strip('"').strip("'")
+    raw_path = Path(cleaned_arg)
+    cwd_dir = Path.cwd().resolve()
+    script_dir = Path(__file__).parent.resolve()
+
+    candidates = [
+        raw_path,
+        cwd_dir / cleaned_arg.lstrip("/\\"),
+        script_dir / cleaned_arg.lstrip("/\\"),
+    ]
+
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return cand.resolve()
+
+    matches = list(cwd_dir.rglob(raw_path.name)) or list(script_dir.rglob(raw_path.name))
+    if matches:
+        return matches[0].resolve()
+
+    return None
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="786 Clinical Skills Assessment Engine")
+    parser.add_argument(
+        "positional_config",
+        nargs="?",
+        type=str,
+        help="Optional positional path to JSON config file",
+    )
     parser.add_argument(
         "-c",
         "--config",
         type=str,
+        dest="flagged_config",
         help="Path or filename of clinical procedure rubric JSON configuration file",
     )
     args = parser.parse_args()
 
+    target_config = args.flagged_config or args.positional_config
     active_config = None
 
-    if args.config:
-        raw_path = Path(args.config)
-        script_dir = Path(__file__).parent.resolve()
-
-        if raw_path.exists():
-            config_path = raw_path.resolve()
-        elif (script_dir / raw_path).exists():
-            config_path = (script_dir / raw_path).resolve()
-        else:
-            matches = list(script_dir.rglob(raw_path.name))
-            config_path = matches[0].resolve() if matches else None
+    if target_config:
+        config_path = resolve_config_path(target_config)
 
         if config_path and config_path.exists():
             print(f"📄 Loading rubric configuration: {config_path}")
-            with open(config_path, "r", encoding="utf-8") as f:
-                active_config = json.load(f)
+            try:
+                with open(config_path, "r", encoding="utf-8") as f:
+                    active_config = json.load(f)
+            except json.JSONDecodeError as err:
+                print(f"❌ Invalid JSON syntax in '{config_path.name}': {err}")
+                sys.exit(1)
         else:
-            print(f"❌ Config file error: Could not locate '{args.config}' in working directory or subfolders.")
+            cwd_dir = Path.cwd().resolve()
+            available_json = [p.name for p in cwd_dir.rglob("*.json")][:10]
+            print(
+                f"❌ Config file error: Could not locate '{target_config}'.\n"
+                f"   Searched in: {cwd_dir}\n"
+                f"   JSON files found nearby: {available_json if available_json else 'None'}"
+            )
             sys.exit(1)
     else:
-        print("ℹ️ No JSON configuration passed via '-c'. Using default test rubric.")
+        print("ℹ️ No JSON configuration passed. Using default test rubric.")
         active_config = SAMPLE_RUBRIC_CONFIG
 
     engine = SkillsAssessmentEngine(config_data=active_config)
+
+    if not engine.procedure_steps:
+        print("❌ Config error: 0 procedure steps were found inside the loaded JSON file.")
+        sys.exit(1)
+
+    # Enforce that no step/L[] is empty
+    try:
+        validate_no_empty_keywords(engine.procedure_steps)
+    except ValueError as err:
+        print(f"❌ Config Validation Failed: {err}")
+        sys.exit(1)
+
     engine.run()
