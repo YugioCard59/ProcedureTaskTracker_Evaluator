@@ -1,24 +1,22 @@
 """
-Strict Annotation & Structural Hybrid PDF Table Generator (TypeError Fix)
+Strict Annotation & Structural Hybrid PDF to Text Formatter
 -------------------------------------------------------------------------------
-Fixes:
-  - TypeError: float object cannot be interpreted as an integer:
-    All page bounding boxes, crop tuples, and annotation coordinate intersections 
-    are explicitly converted to integers using int() / round().
+Converts clinical procedure PDFs into a structured text format containing 
+prominent labels (TITLE, SUBTITLE, STEP, RATIONALE, SUMMARY, CITATIONS, VERSION) 
+optimized for json_builder.py ingestion. Requires explicit input and output 
+directories.
 
 Dependencies:
-    pip install pdfplumber reportlab
+    pip install pdfplumber
 """
 
+import argparse
 import gc
 import os
 import re
 import sys
+from pathlib import Path
 import pdfplumber
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
 def classify_highlight_color(color_val) -> str:
@@ -56,7 +54,6 @@ def get_annotation_rects(page) -> list[dict]:
                 bottom = page_height - y0
                 role = classify_highlight_color(a.get("color"))
 
-                # Explicitly cast coordinates to integers
                 normalized.append({
                     "x0": int(min(x0, x1)),
                     "x1": int(max(x0, x1)),
@@ -74,7 +71,6 @@ def is_text_highlighted(line_bbox: tuple, annots: list[dict]) -> str:
     line_cy = (top + bottom) / 2
 
     for a in annots:
-        # Generous boundary overlap allowance using int bounds
         if (a["x0"] - 10) <= line_cx <= (a["x1"] + 10) and (a["top"] - 8) <= line_cy <= (a["bottom"] + 8):
             return a["role"]
     return "NONE"
@@ -105,7 +101,6 @@ def parse_pdf_document(pdf_path: str) -> tuple[str, list[tuple[str, str]]]:
             width = int(round(float(page.width)))
             height = int(round(float(page.height)))
 
-            # Crop spatial margins with explicit INT values to prevent float errors
             crop_box = (30, 60, width - 30, height - 60)
             cropped = page.crop(crop_box)
             annots = get_annotation_rects(page)
@@ -114,7 +109,6 @@ def parse_pdf_document(pdf_path: str) -> tuple[str, list[tuple[str, str]]]:
             if not words:
                 continue
 
-            # Group words by line level (rounded to int positions)
             lines_dict = {}
             for w in words:
                 top_key = int(round(float(w["top"])))
@@ -126,7 +120,6 @@ def parse_pdf_document(pdf_path: str) -> tuple[str, list[tuple[str, str]]]:
                 line_words = sorted(lines_dict[top_pos], key=lambda x: x["x0"])
                 line_text = " ".join(w["text"] for w in line_words).strip()
 
-                # Scrub Wingdings / Glyphs / Checkboxes / Standalone S/U flags
                 line_text = re.sub(r"[\u2600-\u27BF\uE000-\uF8FF\u25A0-\u25FF\u2713\u2714]", "", line_text)
                 line_text = re.sub(r"\b(S/U|2nd|3rd|n\.d\.|S|U)\b", "", line_text, flags=re.I).strip()
 
@@ -140,10 +133,8 @@ def parse_pdf_document(pdf_path: str) -> tuple[str, list[tuple[str, str]]]:
                     int(max(w["bottom"] for w in line_words))
                 )
 
-                # Check annotation intersection
                 role = is_text_highlighted(line_bbox, annots)
 
-                # Fallback structural keyword tags if annotation intersection missed
                 if role == "NONE":
                     if any(term in line_text for term in ["Entry Measures", "Exit Measures", "Physical Assessment"]):
                         role = "TITLE"
@@ -154,7 +145,6 @@ def parse_pdf_document(pdf_path: str) -> tuple[str, list[tuple[str, str]]]:
 
     gc.collect()
 
-    # Process extracted lines into rows
     doc_title = ""
     structured_rows = []
     summary_items = []
@@ -185,9 +175,7 @@ def parse_pdf_document(pdf_path: str) -> tuple[str, list[tuple[str, str]]]:
                 structured_rows.append(("STEP", current_step))
                 current_step = ""
             structured_rows.append((role, text))
-
         else:
-            # Handle step boundaries vs multi-line sentence continuations
             if is_explicit_step_start(text):
                 if current_step:
                     structured_rows.append(("STEP", current_step))
@@ -205,99 +193,74 @@ def parse_pdf_document(pdf_path: str) -> tuple[str, list[tuple[str, str]]]:
         structured_rows.append(("STEP", current_step))
 
     if summary_items:
-        combined_summary = "Performance Summary Measures:<br/><br/>" + "<br/>".join(summary_items)
+        combined_summary = "Performance Summary Measures: " + " ".join(summary_items)
         structured_rows.append(("SUMMARY_BLOCK", combined_summary))
 
     return doc_title, structured_rows
 
 
-def generate_clean_table_pdf(input_path: str, output_path: str) -> None:
-    """Generates the single-column table output with TITLE, SUBTITLE, and STEP labels."""
-    doc_title, structured_rows = parse_pdf_document(input_path)
+def generate_clean_text_file(input_path: Path, output_dir: Path) -> Path:
+    """Parses the PDF and writes out a clean, structured text file into the target directory."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / f"{input_path.stem}_formatted.txt"
 
-    doc = SimpleDocTemplate(
-        output_path,
-        pagesize=letter,
-        rightMargin=36,
-        leftMargin=36,
-        topMargin=36,
-        bottomMargin=36,
-    )
+    doc_title, structured_rows = parse_pdf_document(str(input_path))
 
-    styles = getSampleStyleSheet()
+    with open(output_path, "w", encoding="utf-8") as f:
+        if doc_title:
+            clean_main_title = re.sub(r"^(TITLE|SUBTITLE|STEP|RATIONALE):\s*", "", doc_title, flags=re.I).strip()
+            f.write(f"TITLE: {clean_main_title}\n")
 
-    instruction_style = ParagraphStyle("Instr", parent=styles["Normal"], fontSize=9, leading=13, spaceAfter=8)
-    cell_style = ParagraphStyle("Cell", parent=styles["Normal"], fontSize=9, leading=13)
-    title_style = ParagraphStyle("TitleCell", parent=styles["Heading2"], fontSize=10, leading=14)
-    subtitle_style = ParagraphStyle("SubtitleCell", parent=styles["Heading3"], fontSize=9.5, leading=13.5)
+        for row_type, text in structured_rows:
+            clean_text = re.sub(r"^(TITLE|SUBTITLE|STEP|RATIONALE):\s*", "", text, flags=re.I).strip()
 
-    story = [
-        Paragraph(
-            "<b>Instructions:</b> Please add standardized peer reviewed rationales for each step in "
-            "the appropriate <b>RATIONALE:</b> boxes, please provide all citations to rationales in the "
-            "<b>CITATIONS:</b> box and update the Skills Performance version used in the <b>VERSION:</b> box. "
-            "When complete please upload the document through the appropriate channels for APTT use. Thank you.",
-            instruction_style
-        ),
-        Spacer(1, 8)
-    ]
+            if not clean_text:
+                continue
 
-    table_data = []
+            if row_type == "TITLE":
+                f.write(f"TITLE: {clean_text}\n")
+            elif row_type == "SUBTITLE":
+                f.write(f"SUBTITLE: {clean_text}\n")
+            elif row_type == "STEP":
+                f.write(f"STEP: {clean_text}\n")
+                f.write("RATIONALE:\n")
+            elif row_type == "SUMMARY_BLOCK":
+                f.write(f"SUMMARY: {clean_text}\n")
 
-    if doc_title:
-        table_data.append([Paragraph(f"<b>TITLE:</b> {doc_title}", title_style)])
+        # Append trailing metadata blocks required by json_builder.py
+        f.write("CITATIONS:\n")
+        f.write("VERSION:\n")
 
-    for row_type, text in structured_rows:
-        if row_type == "TITLE":
-            table_data.append([Paragraph(f"<b>TITLE:</b> {text}", title_style)])
-
-        elif row_type == "SUBTITLE":
-            table_data.append([Paragraph(f"<b>SUBTITLE:</b> {text}", subtitle_style)])
-
-        elif row_type == "STEP":
-            table_data.append([Paragraph(f"<b>STEP:</b> {text}", cell_style)])
-            table_data.append([Paragraph("<b>RATIONALE:</b> ", cell_style)])
-
-        elif row_type == "SUMMARY_BLOCK":
-            table_data.append([Paragraph(f"<b>SUMMARY:</b> {text}", cell_style)])
-
-    # Append empty Citations and Version rows at the end
-    table_data.append([Paragraph("<b>CITATIONS:</b> ", cell_style)])
-    table_data.append([Paragraph("<b>VERSION:</b> ", cell_style)])
-
-    pdf_table = Table(table_data, colWidths=[540])
-    pdf_table.setStyle(TableStyle([
-        ('GRID', (0, 0), (-1, -1), 0.75, colors.black),
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('TOPPADDING', (0, 0), (-1, -1), 6),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-        ('LEFTPADDING', (0, 0), (-1, -1), 8),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-    ]))
-
-    story.append(pdf_table)
-    doc.build(story)
+    return output_path
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python clean_pdf.py <input_pdf_or_folder>", file=sys.stderr)
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Clinical Procedure PDF to Text Reformatter Pipeline.")
+    # Both input and output are now strictly required parameters without hardcoded defaults
+    parser.add_argument("input", type=Path, help="Path to input PDF file or directory.")
+    parser.add_argument("output", type=Path, help="Path to target output directory.")
 
-    target_path = os.path.abspath(sys.argv[1])
+    args = parser.parse_args()
 
-    if os.path.isfile(target_path):
-        out = os.path.splitext(target_path)[0] + "_clean.pdf"
-        generate_clean_table_pdf(target_path, out)
-        print(f"Successfully generated: {out}")
-    elif os.path.isdir(target_path):
-        for root, _, files in os.walk(target_path):
-            for file in files:
-                if file.lower().endswith(".pdf") and "_clean" not in file.lower():
-                    inp = os.path.join(root, file)
-                    out = os.path.splitext(inp)[0] + "_clean.pdf"
-                    try:
-                        generate_clean_table_pdf(inp, out)
-                        print(f"Cleaned: {file} -> {os.path.basename(out)}")
-                    except Exception as e:
-                        print(f"Error processing {file}: {e}", file=sys.stderr)
+    try:
+        if args.input.is_file():
+            if args.input.suffix.lower() != ".pdf":
+                print(f"❌ Error: '{args.input}' is not a valid PDF file.")
+                sys.exit(1)
+            print(f"📄 Processing single PDF: '{args.input.name}'...", flush=True)
+            out_path = generate_clean_text_file(args.input, args.output)
+            print(f"✨ Done! Saved text file to: '{out_path}'", flush=True)
+        elif args.input.is_dir():
+            print(f"📂 Scanning directory: '{args.input}'...", flush=True)
+            pdf_files = [f for f in args.input.rglob("*.pdf") if not f.name.endswith("_formatted.txt") and not f.name.endswith("_clean.pdf")]
+            for pdf_file in pdf_files:
+                print(f"🔄 Processing: {pdf_file.name} ...", flush=True)
+                out_path = generate_clean_text_file(pdf_file, args.output)
+                print(f"  ✓ Saved text file to: '{out_path}'\n", flush=True)
+            print("✨ Done processing all files!", flush=True)
+        else:
+            print(f"❌ Error: Path '{args.input}' does not exist.")
+            sys.exit(1)
+    except KeyboardInterrupt:
+        print("\n\n⚠️ Process interrupted by user. Exiting safely...", flush=True)
+        sys.exit(0)

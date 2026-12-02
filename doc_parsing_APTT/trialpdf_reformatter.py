@@ -1,7 +1,7 @@
-"""Clinical Procedure PDF Reformatter & Intelligent Two-Pass Parser.
+"""Clinical Procedure PDF Reformatter & Intelligent Two-Pass State Machine Parser.
 
-Adheres to object-oriented principles, clean code standards, and uses a two-pass 
-structural sweep to accurately classify titles, indented steps, sub-items, and metadata.
+Adheres to object-oriented programming, clean code standards, and enforces strict 
+block-level indentation signature tracking, bold-only titles, and step wrapping.
 """
 
 import argparse
@@ -33,13 +33,13 @@ class BaseTextExtractor(ABC):
     """Abstract interface for document text extraction."""
 
     @abstractmethod
-    def extract_lines(self, file_path: Path) -> List[Tuple[str, float, bool]]:
-        """Extracts text lines with horizontal coordinate (x0) and font-weight metadata."""
+    def extract_lines(self, file_path: Path) -> List[Tuple[str, float, bool, int]]:
+        """Extracts text lines with coordinate (x0), font-weight, and page number metadata."""
         pass
 
 
 class LocalPDFTextExtractor(BaseTextExtractor):
-    """Local extractor using pdfplumber with coordinate and font-weight inspection."""
+    """Local extractor using pdfplumber with precise word spacing and artifact scrubbing."""
 
     def __init__(self, verbose: bool = False) -> None:
         self.verbose = verbose
@@ -49,21 +49,26 @@ class LocalPDFTextExtractor(BaseTextExtractor):
             print(f"  [DEBUG EXTRACTOR] {message}", flush=True)
 
     @staticmethod
-    def _is_noise_line(line: str) -> bool:
-        """Filters out form fields, checkboxes, signatures, and column header bleeding."""
+    def _is_noise_line(line: str, page_num: int) -> bool:
+        """Filters out administrative preambles, form fields, signatures, and repeating headers."""
         lower_line = line.lower()
         
         noise_triggers = [
-            "name:", "date:", "page ", "revised", "for educational use only",
+            "print student's name:", "date:", "page ", "revised", "for educational use only",
             "faculty signature", "student signature", "time completed", 
-            "start time", "end time", "comments:", "s/u", "✓", "✔"
+            "start time", "end time", "comments:", "s/u", "✓", "✔",
+            "if the student is successful", "conference form", "competency form",
+            "recheck(s)", "complete form should be placed"
         ]
         
         if any(trigger in lower_line for trigger in noise_triggers):
             return True
+
+        # Omit repeating section titles or stray headers occurring outside the table on later pages (>1)
+        if page_num > 1 and lower_line in ["physical assessment", "safety assessment/general survey"]:
+            return True
             
-        # Filter table column artifacts like standalone "2nd", "3rd", checkmarks, or symbols
-        if re.fullmatch(r"\b\d+(st|nd|rd|th)\b", lower_line.strip()):
+        if re.fullmatch(r"\b(\d+(st|nd|rd|th)|nd|rd|st|th)\b", lower_line.strip()):
             return True
 
         if re.fullmatch(r"[✓✔\s_\-/\\]+", line):
@@ -73,12 +78,14 @@ class LocalPDFTextExtractor(BaseTextExtractor):
 
     @staticmethod
     def _clean_text_debris(text: str) -> str:
-        """Removes stray table column headers and checkboxes embedded in text strings."""
-        text = re.sub(r"\b\d+(st|nd|rd|th)\b", "", text)
+        """Removes stray table column headers, checkboxes, and trailing underlines."""
+        text = re.sub(r"\b(\d+(st|nd|rd|th)|nd|rd|st|th)\b", "", text, flags=re.IGNORECASE)
         text = re.sub(r"[✓✔]", "", text)
+        # Completely strip trailing underscores, dashes, and extra whitespace
+        text = re.sub(r"[\s_—-]+$", "", text)
         return re.sub(r"[ \t]+", " ", text).strip()
 
-    def extract_lines(self, file_path: Path) -> List[Tuple[str, float, bool]]:
+    def extract_lines(self, file_path: Path) -> List[Tuple[str, float, bool, int]]:
         extracted_data = []
         try:
             self._log(f"Opening PDF with pdfplumber: {file_path.name}")
@@ -89,18 +96,20 @@ class LocalPDFTextExtractor(BaseTextExtractor):
                 for idx, page in enumerate(pdf.pages, start=1):
                     self._log(f"--- Processing Page {idx} of {total_pages} ---")
                     
-                    # Extract words with font name attributes to detect bolding
-                    words = page.extract_words(keep_blank_chars=False, x_tolerance=2, y_tolerance=3, extra_attrs=["fontname"])
+                    width = float(page.width)
+                    height = float(page.height)
+                    cropped = page.crop((20, 50, width - 20, height - 50))
+
+                    words = cropped.extract_words(keep_blank_chars=False, x_tolerance=1, y_tolerance=2, extra_attrs=["fontname"])
                     if not words:
                         continue
 
-                    # Group words into vertical lines using top coordinate buckets
                     lines_dict = []
                     for word in words:
-                        top_y = round(word["top"] / 4) * 4
+                        top_y = round(word["top"] / 2) * 2
                         found = False
                         for l_item in lines_dict:
-                            if abs(l_item["y"] - top_y) <= 3:
+                            if abs(l_item["y"] - top_y) <= 2:
                                 l_item["words"].append(word)
                                 found = True
                                 break
@@ -113,20 +122,18 @@ class LocalPDFTextExtractor(BaseTextExtractor):
                         line_words = sorted(l_item["words"], key=lambda w: w["x0"])
                         x0_coord = line_words[0]["x0"] if line_words else 0.0
                         
-                        # Determine if the line has bold text characteristics
                         is_bold = any("bold" in str(w.get("fontname", "")).lower() for w in line_words)
 
                         line_str = " ".join([w["text"] for w in line_words])
                         cleaned_line = self._clean_text_debris(line_str)
-                        cleaned_line = cleaned_line.rstrip(" _-/\\")
 
                         if not cleaned_line:
                             continue
 
-                        if self._is_noise_line(cleaned_line):
+                        if self._is_noise_line(cleaned_line, idx):
                             continue
                         else:
-                            extracted_data.append((cleaned_line, x0_coord, is_bold))
+                            extracted_data.append((cleaned_line, x0_coord, is_bold, idx))
 
         except Exception as err:
             raise RuntimeError(f"Local extraction failed for {file_path.name}: {err}") from err
@@ -135,7 +142,7 @@ class LocalPDFTextExtractor(BaseTextExtractor):
 
 
 class ProcedureParserService:
-    """Two-pass intelligent parser service performing a structural sweep before schema mapping."""
+    """Intelligent State-Machine Parser enforcing block-level signature indentation and bold titles."""
 
     STEP_PREFIX_REGEX = re.compile(
         r"^(\(?\d+[\.\)]|\(?[a-zA-Z][\.\)]|\(?[ivxLCDM]+[\.\)])\s*(.*)",
@@ -149,12 +156,12 @@ class ProcedureParserService:
         if self.verbose:
             print(f"  [DEBUG PARSER] {message}", flush=True)
 
-    def parse_stream_to_schema(self, line_stream: List[Tuple[str, float, bool]]) -> ProcedureDocumentSchema:
-        """Executes a two-pass sweep to classify and bundle lines into a strict procedure schema."""
+    def parse_stream_to_schema(self, line_stream: List[Tuple[str, float, bool, int]]) -> ProcedureDocumentSchema:
+        """Executes state-machine parsing with block-level indentation signature tracking."""
         if not line_stream:
             return ProcedureDocumentSchema(main_title="Clinical Procedure")
 
-        main_title = "Physical Assessment"
+        main_title = "Clinical Procedure"
         swept_lines = []
         summary_lines = []
         citations_lines = []
@@ -162,15 +169,22 @@ class ProcedureParserService:
 
         parsing_state = "BODY"
         first_line = True
+        body_started = False
 
-        # --- PASS 1: STRUCTURAL SWEEP & CLASSIFICATION ---
-        for text, x0, is_bold in line_stream:
+        # --- PASS 1: STREAM COLLECTION & CLASSIFICATION ---
+        for text, x0, is_bold, page_num in line_stream:
             lower_text = text.lower()
 
             if first_line:
                 main_title = re.sub(r"\s*\([^)]*\)", "", text).strip()
                 first_line = False
                 continue
+
+            if not body_started:
+                if any(t in lower_text for t in ["performs", "check", "verify"]) or is_bold or x0 < 40:
+                    body_started = True
+                else:
+                    continue
 
             if "performance summary" in lower_text or "summary measures" in lower_text:
                 parsing_state = "SUMMARY"
@@ -195,23 +209,18 @@ class ProcedureParserService:
                 version_lines.append(text)
                 continue
 
-            # Classify line type during sweep
-            has_prefix = bool(self.STEP_PREFIX_REGEX.match(text))
-            is_all_caps = text.isupper() and len(text.split()) > 1
+            # Strict Title Rule: Must be ALL BOLD. Non-bold lines are NEVER titles.
+            is_title = is_bold and (x0 < 45 or len(text.split()) <= 6)
 
-            if is_bold or (is_all_caps and x0 < 60 and not has_prefix):
-                line_type = "TITLE"
-            elif has_prefix or x0 > 45:
-                line_type = "STEP"
-            else:
-                line_type = "TITLE" if len(text.split()) <= 5 else "STEP"
-
+            line_type = "TITLE" if is_title else "STEP"
             swept_lines.append({"text": text, "type": line_type, "x0": x0})
-            self._log(f"Sweep Classified [{line_type}] (x0={x0:.1f}, bold={is_bold}): {text[:50]}")
+            self._log(f"Pass 1 [{line_type}] (x0={x0:.1f}, bold={is_bold}): {text[:50]}")
 
-        # --- PASS 2: ASSEMBLY & SCHEMA MAPPING ---
+        # --- PASS 2: BLOCK-SIGNATURE STEP ASSEMBLY & CONTINUATION WRAPPING ---
         elements = []
         current_step_content = None
+        has_active_title = False
+        block_signature_x0 = None  # Tracks the exact indentation signature for the current section block
 
         for item in swept_lines:
             ltype = item["type"]
@@ -219,29 +228,50 @@ class ProcedureParserService:
             x0 = item["x0"]
 
             if ltype == "TITLE":
-                # If we had an active step building, finalize it first
                 if current_step_content:
                     elements.append({"type": "STEP", "content": current_step_content})
                     elements.append({"type": "RATIONALE", "content": ""})
                     current_step_content = None
+                
+                has_active_title = True
+                block_signature_x0 = None  # Reset block signature for new section
+                
+                clean_title = re.sub(r"[\s_—-]+$", "", text)
+                elements.append({"type": "TITLE", "content": clean_title})
+            else:
+                if not has_active_title:
+                    elements.append({"type": "TITLE", "content": "Procedure Steps"})
+                    has_active_title = True
 
-                elements.append({"type": "TITLE", "content": text})
-            elif ltype == "STEP":
                 match = self.STEP_PREFIX_REGEX.match(text)
-                if match:
-                    # New numbered/lettered step starts
-                    if current_step_content:
-                        elements.append({"type": "STEP", "content": current_step_content})
-                        elements.append({"type": "RATIONALE", "content": ""})
-                    current_step_content = match.group(2).strip()
-                else:
-                    # Continuation line or unnumbered sub-item belonging to current step
-                    if current_step_content:
-                        current_step_content += f" {text}"
-                    else:
-                        current_step_content = text
+                
+                # Establish block signature x0 from the first step in this block if not set
+                if block_signature_x0 is None:
+                    block_signature_x0 = x0
 
-        # Finalize any trailing step
+                # Determine if this line starts a new step or continues the previous step
+                # A line is a new step if:
+                # 1. It has an explicit prefix (1., a., etc.), OR
+                # 2. Its x0 matches the block signature x0 (within a 4px tolerance) and it's not a continuation.
+                is_matching_signature = abs(x0 - block_signature_x0) <= 4
+                is_new_step = match or (is_matching_signature and current_step_content is not None and not current_step_content.endswith(":"))
+
+                # Special case: if this is the very first step in the block, it sets the baseline
+                if current_step_content is None:
+                    step_body = match.group(2).strip() if match else text
+                    current_step_content = re.sub(r"[\s_—-]+$", "", step_body)
+                elif is_new_step:
+                    # Flush previous step and start new one
+                    elements.append({"type": "STEP", "content": current_step_content})
+                    elements.append({"type": "RATIONALE", "content": ""})
+                    
+                    step_body = match.group(2).strip() if match else text
+                    current_step_content = re.sub(r"[\s_—-]+$", "", step_body)
+                else:
+                    # Continuation line (deeper indent or follows a colon)
+                    clean_continuation = re.sub(r"[\s_—-]+$", "", text)
+                    current_step_content += f" {clean_continuation}"
+
         if current_step_content:
             elements.append({"type": "STEP", "content": current_step_content})
             elements.append({"type": "RATIONALE", "content": ""})

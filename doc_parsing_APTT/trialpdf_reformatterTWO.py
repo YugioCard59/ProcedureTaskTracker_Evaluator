@@ -1,7 +1,7 @@
-"""Clinical Procedure PDF Reformatter & Intelligent Two-Pass Indentation Parser.
+"""Clinical Procedure PDF Reformatter & Intelligent Two-Pass State Machine Parser.
 
-Adheres to object-oriented programming, clean code standards, and implements 
-precise indentation-based step grouping and continuation wrapping.
+Adheres to object-oriented programming, clean code standards, and enforces strict 
+title-to-step containment, strict line-by-line step separation, and trailing noise cleanup.
 """
 
 import argparse
@@ -39,7 +39,7 @@ class BaseTextExtractor(ABC):
 
 
 class LocalPDFTextExtractor(BaseTextExtractor):
-    """Local extractor using pdfplumber with precise X-coordinate and font inspection."""
+    """Local extractor using pdfplumber with precise word spacing and artifact scrubbing."""
 
     def __init__(self, verbose: bool = False) -> None:
         self.verbose = verbose
@@ -50,19 +50,20 @@ class LocalPDFTextExtractor(BaseTextExtractor):
 
     @staticmethod
     def _is_noise_line(line: str) -> bool:
-        """Filters out form fields, checkboxes, signatures, and column header bleeding."""
+        """Filters out administrative preambles, form fields, signatures, and headers."""
         lower_line = line.lower()
         
         noise_triggers = [
-            "name:", "date:", "page ", "revised", "for educational use only",
+            "print student's name:", "date:", "page ", "revised", "for educational use only",
             "faculty signature", "student signature", "time completed", 
-            "start time", "end time", "comments:", "s/u", "✓", "✔"
+            "start time", "end time", "comments:", "s/u", "✓", "✔",
+            "if the student is successful", "conference form", "competency form",
+            "recheck(s)", "complete form should be placed"
         ]
         
         if any(trigger in lower_line for trigger in noise_triggers):
             return True
             
-        # Filter table column artifacts like standalone ordinals, checkmarks, or symbols
         if re.fullmatch(r"\b(\d+(st|nd|rd|th)|nd|rd|st|th)\b", lower_line.strip()):
             return True
 
@@ -73,9 +74,10 @@ class LocalPDFTextExtractor(BaseTextExtractor):
 
     @staticmethod
     def _clean_text_debris(text: str) -> str:
-        """Removes stray table column headers and checkboxes embedded in text strings."""
+        """Removes stray table column headers, checkboxes, and trailing underlines."""
         text = re.sub(r"\b(\d+(st|nd|rd|th)|nd|rd|st|th)\b", "", text, flags=re.IGNORECASE)
         text = re.sub(r"[✓✔]", "", text)
+        text = re.sub(r"[\s_—-]+$", "", text)
         return re.sub(r"[ \t]+", " ", text).strip()
 
     def extract_lines(self, file_path: Path) -> List[Tuple[str, float, bool]]:
@@ -89,16 +91,16 @@ class LocalPDFTextExtractor(BaseTextExtractor):
                 for idx, page in enumerate(pdf.pages, start=1):
                     self._log(f"--- Processing Page {idx} of {total_pages} ---")
                     
-                    words = page.extract_words(keep_blank_chars=False, x_tolerance=2, y_tolerance=3, extra_attrs=["fontname"])
+                    words = page.extract_words(keep_blank_chars=False, x_tolerance=1, y_tolerance=2, extra_attrs=["fontname"])
                     if not words:
                         continue
 
                     lines_dict = []
                     for word in words:
-                        top_y = round(word["top"] / 4) * 4
+                        top_y = round(word["top"] / 2) * 2
                         found = False
                         for l_item in lines_dict:
-                            if abs(l_item["y"] - top_y) <= 3:
+                            if abs(l_item["y"] - top_y) <= 2:
                                 l_item["words"].append(word)
                                 found = True
                                 break
@@ -115,7 +117,6 @@ class LocalPDFTextExtractor(BaseTextExtractor):
 
                         line_str = " ".join([w["text"] for w in line_words])
                         cleaned_line = self._clean_text_debris(line_str)
-                        cleaned_line = cleaned_line.rstrip(" _-/\\")
 
                         if not cleaned_line:
                             continue
@@ -132,12 +133,7 @@ class LocalPDFTextExtractor(BaseTextExtractor):
 
 
 class ProcedureParserService:
-    """Two-pass intelligent parser service managing strict indentation hierarchy and step wrapping."""
-
-    STEP_PREFIX_REGEX = re.compile(
-        r"^(\(?\d+[\.\)]|\(?[a-zA-Z][\.\)]|\(?[ivxLCDM]+[\.\)])\s*(.*)",
-        re.IGNORECASE,
-    )
+    """Intelligent State-Machine Parser enforcing strict title hierarchies and line-by-line step separation."""
 
     def __init__(self, verbose: bool = False) -> None:
         self.verbose = verbose
@@ -147,11 +143,11 @@ class ProcedureParserService:
             print(f"  [DEBUG PARSER] {message}", flush=True)
 
     def parse_stream_to_schema(self, line_stream: List[Tuple[str, float, bool]]) -> ProcedureDocumentSchema:
-        """Executes a two-pass sweep: Pass 1 tags structural roles, Pass 2 evaluates precise indentation wrappers."""
+        """Executes structural sweep where every distinct non-title line under a section forms its own step."""
         if not line_stream:
             return ProcedureDocumentSchema(main_title="Clinical Procedure")
 
-        main_title = "Physical Assessment"
+        main_title = "Clinical Procedure"
         swept_lines = []
         summary_lines = []
         citations_lines = []
@@ -159,8 +155,9 @@ class ProcedureParserService:
 
         parsing_state = "BODY"
         first_line = True
+        body_started = False
 
-        # --- PASS 1: STRUCTURAL SWEEP & INITIAL CLASSIFICATION ---
+        # --- PASS 1: STRUCTURAL SWEEP & CLASSIFICATION ---
         for text, x0, is_bold in line_stream:
             lower_text = text.lower()
 
@@ -168,6 +165,12 @@ class ProcedureParserService:
                 main_title = re.sub(r"\s*\([^)]*\)", "", text).strip()
                 first_line = False
                 continue
+
+            if not body_started:
+                if "performs" in lower_text or "check" in lower_text or is_bold or x0 < 40:
+                    body_started = True
+                else:
+                    continue
 
             if "performance summary" in lower_text or "summary measures" in lower_text:
                 parsing_state = "SUMMARY"
@@ -192,70 +195,34 @@ class ProcedureParserService:
                 version_lines.append(text)
                 continue
 
-            has_prefix = bool(self.STEP_PREFIX_REGEX.match(text))
-            is_all_caps = text.isupper() and len(text.split()) > 1
+            # TITLE Rule: Bold OR standalone line ending with colon ":"
+            is_title_candidate = False
+            if is_bold or text.endswith(":"):
+                is_title_candidate = True
 
-            # Titles are explicitly bolded or short all-caps headers at the left margin
-            if is_bold or (is_all_caps and x0 < 60 and not has_prefix and len(text.split()) <= 6):
-                line_type = "TITLE"
-            else:
-                line_type = "CANDIDATE_STEP"
-
+            line_type = "TITLE" if is_title_candidate else "STEP"
             swept_lines.append({"text": text, "type": line_type, "x0": x0})
             self._log(f"Sweep Pass 1 [{line_type}] (x0={x0:.1f}, bold={is_bold}): {text[:50]}")
 
-        # --- PASS 2: INDENTATION HIERARCHY & WRAPPER ASSEMBLY ---
+        # --- PASS 2: STRICT LINE-BY-LINE STEP ASSEMBLY ---
         elements = []
-        current_step_content = None
-        baseline_step_x0 = None
+        has_active_title = False
 
         for item in swept_lines:
             ltype = item["type"]
             text = item["text"]
-            x0 = item["x0"]
 
             if ltype == "TITLE":
-                # Finalize any pending step before switching to a new title block
-                if current_step_content:
-                    elements.append({"type": "STEP", "content": current_step_content})
-                    elements.append({"type": "RATIONALE", "content": ""})
-                    current_step_content = None
-                
-                baseline_step_x0 = None  # Reset indentation baseline for new section
+                has_active_title = True
                 elements.append({"type": "TITLE", "content": text})
             else:
-                # Check for explicit numbered prefix
-                match = self.STEP_PREFIX_REGEX.match(text)
-                if match:
-                    if current_step_content:
-                        elements.append({"type": "STEP", "content": current_step_content})
-                        elements.append({"type": "RATIONALE", "content": ""})
-                    current_step_content = match.group(2).strip()
-                    baseline_step_x0 = x0
-                    continue
+                if not has_active_title:
+                    elements.append({"type": "TITLE", "content": "Procedure Steps"})
+                    has_active_title = True
 
-                # Establish baseline indentation for unnumbered lists if not set
-                if baseline_step_x0 is None:
-                    baseline_step_x0 = x0
-
-                # Indentation Rule: If x0 matches baseline (within 6 pts tolerance), it's a new step.
-                # If x0 is significantly larger (> baseline + 6), it's a continuation line.
-                if abs(x0 - baseline_step_x0) <= 6:
-                    if current_step_content:
-                        elements.append({"type": "STEP", "content": current_step_content})
-                        elements.append({"type": "RATIONALE", "content": ""})
-                    current_step_content = text
-                else:
-                    # Deeper indentation -> wrap and append to current step
-                    if current_step_content:
-                        current_step_content += f" {text}"
-                    else:
-                        current_step_content = text
-
-        # Finalize any trailing step
-        if current_step_content:
-            elements.append({"type": "STEP", "content": current_step_content})
-            elements.append({"type": "RATIONALE", "content": ""})
+                # Strict Rule: Every non-title line is its own standalone step
+                elements.append({"type": "STEP", "content": text})
+                elements.append({"type": "RATIONALE", "content": ""})
 
         summary_full = "<br/>".join(summary_lines) if summary_lines else None
         citations_full = "<br/>".join(citations_lines) if citations_lines else None

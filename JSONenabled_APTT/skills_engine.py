@@ -20,9 +20,11 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 import webbrowser
 import zipfile
-
+import torch
+import whisper
 import numpy as np
 import sounddevice as sd
+from silero_vad import load_silero_vad
 
 
 NURSING_INITIAL_PROMPT = (
