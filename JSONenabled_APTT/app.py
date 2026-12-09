@@ -1,20 +1,27 @@
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, FileResponse
 import json
 import asyncio
+import re
+from datetime import datetime
 from pathlib import Path
 
-# Import your core classes and functions from your existing script
+# Import core classes and functions from your skills engine
 from skills_engine import (
     SkillsAssessmentEngine, 
-    resolve_config_path, 
-    validate_no_empty_keywords,
+    VADAudioTranscriber,
+    ProcedureStepEvaluator,
+    ReportGenerator,
+    UtteranceEntry,
     SAMPLE_RUBRIC_CONFIG
 )
 
 app = FastAPI(title="Clinical Skills Assessment Server")
 
-# HTML Frontend served directly by FastAPI for easy laptop demoing
+# Store the path to the latest generated report globally for web viewing
+latest_report_path: Path | None = None
+
+# HTML Frontend served directly by FastAPI
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -38,7 +45,7 @@ HTML_TEMPLATE = """
 <body>
     <div class="card">
         <h1>Bedside Nursing Hand Hygiene & Safety Evaluation</h1>
-        <p>Click start, perform your procedure out loud, state <strong>"Next"</strong> between steps, and say <strong>"Stop Program"</strong> when finished.</p>
+        <p>Click start, perform your procedure out loud into your laptop microphone, state <strong>"Next"</strong> between steps, and say <strong>"Stop Program"</strong> when finished.</p>
         
         <button id="toggleBtn" class="btn" onclick="toggleSession()">Start Assessment</button>
         <div id="status">Status: Idle</div>
@@ -55,14 +62,13 @@ HTML_TEMPLATE = """
             const transcriptBox = document.getElementById('transcript-box');
 
             if (!isRunning) {
-                // Connect to FastAPI backend via WebSocket
                 ws = new WebSocket(`ws://${window.location.host}/ws-assessment`);
                 
                 ws.onopen = () => {
                     isRunning = true;
                     btn.textContent = "Stop Program";
                     btn.className = "btn stop";
-                    statusDiv.textContent = "Status: 🎙️ Listening & Recording Audio...";
+                    statusDiv.textContent = "Status: 🎙️ Listening via Laptop Microphone...";
                     transcriptBox.innerHTML = "";
                 };
 
@@ -74,7 +80,6 @@ HTML_TEMPLATE = """
                     } else if (data.type === "complete") {
                         statusDiv.textContent = "Status: ✅ Assessment Complete! Opening report...";
                         stopSession();
-                        // Open the generated report automatically
                         if(data.report_url) {
                             window.open(data.report_url, '_blank');
                         }
@@ -115,41 +120,100 @@ HTML_TEMPLATE = """
 async def get_index():
     return HTML_TEMPLATE
 
+@app.get("/report-view")
+async def view_report():
+    global latest_report_path
+    if latest_report_path and latest_report_path.exists():
+        return FileResponse(latest_report_path)
+    return HTMLResponse("<h3>Report not found or session not completed yet.</h3>", status_code=404)
+
 @app.websocket("/ws-assessment")
 async def websocket_assessment(websocket: WebSocket):
     await websocket.accept()
+    global latest_report_path
     
-    # Load configuration (using your sample rubric or custom config)
     active_config = SAMPLE_RUBRIC_CONFIG
     engine = SkillsAssessmentEngine(config_data=active_config)
     
-    # Mocking a live stream loop feed back to client for demo presentation
+    # Initialize real VAD Audio Transcriber with model_size="tiny" to eliminate lag
+    transcriber = VADAudioTranscriber(
+        sample_rate=16000,
+        silence_duration_ms=500,
+        initial_prompt="Verifying healthcare provider orders and hospital policy. Gathering equipment, checking expiration dates. Performing hand hygiene, putting on PPE. Next.",
+        model_size="tiny",
+        max_buffer_seconds=6.0
+    )
+    
+    transcript_buffer: list[UtteranceEntry] = []
+    transcriber.start_stream()
+    
     try:
-        await asyncio.sleep(1)
-        # Simulate real-time interaction feedback loop for your management demo
         await websocket.send_text(json.dumps({
-            "type": "transcript", 
-            "time": "12:00:01", 
-            "text": "Verifying healthcare provider orders and hospital policy."
+            "type": "transcript",
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "text": f"Microphone active on [{transcriber.device_name}]. Speak your procedure..."
         }))
-        await asyncio.sleep(2)
-        await websocket.send_text(json.dumps({
-            "type": "transcript", 
-            "time": "12:00:04", 
-            "text": "Next"
-        }))
-        await asyncio.sleep(2)
-        
-        # Run report generation process
-        report_path = engine.run_mock_web_report() # or trigger your ReportGenerator here
-        
+
+        while True:
+            # Non-blocking poll of speech utterances from the microphone stream
+            spoken_text = await asyncio.to_thread(transcriber.get_speech_utterance, 0.3)
+            current_time = datetime.now().strftime("%H:%M:%S")
+
+            if spoken_text:
+                cleaned = spoken_text.strip()
+                if cleaned:
+                    print(f"[{current_time}] HEARD: {cleaned}")
+                    
+                    # Check if user said "stop program"
+                    if re.search(r"\bstop\s+program\b", cleaned, re.IGNORECASE):
+                        sub_text = re.sub(r"\bstop\s+program\b", "", cleaned, flags=re.IGNORECASE).strip()
+                        if sub_text:
+                            transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=sub_text))
+                            await websocket.send_text(json.dumps({
+                                "type": "transcript",
+                                "time": current_time,
+                                "text": sub_text
+                            }))
+                        break
+
+                    transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=cleaned))
+                    await websocket.send_text(json.dumps({
+                        "type": "transcript",
+                        "time": current_time,
+                        "text": cleaned
+                    }))
+
+            await asyncio.sleep(0.1)
+
+    except WebSocketDisconnect:
+        print("Client disconnected from WebSocket session.")
+    finally:
+        # Flush any remaining speech buffer on exit
+        final_text = transcriber.flush_final_speech()
+        if final_text:
+            final_clean = re.sub(r"\bstop\s+program\b", "", final_text, flags=re.IGNORECASE).strip()
+            if final_clean:
+                current_time = datetime.now().strftime("%H:%M:%S")
+                transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=final_clean))
+
+        transcriber.stop_stream()
+
+        # Run real evaluation pass using ProcedureStepEvaluator
+        evaluator = ProcedureStepEvaluator(engine.procedure_steps)
+        evaluator.process_pass_two(transcript_buffer)
+
+        # Generate HTML report
+        latest_report_path = ReportGenerator.generate_annotated_html_report(
+            metadata=engine.metadata,
+            audit_results=evaluator.audit_results,
+            auto_open=False
+        )
+
+        # Notify frontend that assessment is complete and provide report URL
         await websocket.send_text(json.dumps({
             "type": "complete",
-            "report_url": f"/report-view"
+            "report_url": "/report-view"
         }))
-        
-    except WebSocketDisconnect:
-        print("Client disconnected from assessment session.")
 
 if __name__ == "__main__":
     import uvicorn
