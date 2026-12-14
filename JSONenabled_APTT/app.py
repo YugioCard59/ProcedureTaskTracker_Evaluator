@@ -44,7 +44,7 @@ HTML_TEMPLATE = """
 </head>
 <body>
     <div class="card">
-        <h1>Bedside Nursing Hand Hygiene & Safety Evaluation</h1>
+        <h1>All Skills Evaluation</h1>
         <p>Click start, perform your procedure out loud into your laptop microphone, state <strong>"Next"</strong> between steps, and say <strong>"Stop Program"</strong> when finished.</p>
         
         <button id="toggleBtn" class="btn" onclick="toggleSession()">Start Assessment</button>
