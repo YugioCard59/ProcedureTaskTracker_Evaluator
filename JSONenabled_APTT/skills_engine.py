@@ -20,11 +20,8 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 import webbrowser
 import zipfile
-import torch
-import whisper
 import numpy as np
 import sounddevice as sd
-from silero_vad import load_silero_vad
 
 
 NURSING_INITIAL_PROMPT = (
@@ -494,6 +491,11 @@ class ProcedureStepEvaluator:
                 "feedback": "No audio input captured during assessment.",
             })
 
+# helper function for ReportGenerator, called inside ReportGenerator.create_zip_log when formatting transcript_lines for raw_transcripts.txt for troubleshooting
+def _sanitize_log_line(text: str) -> str:
+    """Removes control characters and normalizes whitespace for safe plain-text log output."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
+
 
 class ReportGenerator:
     """Generates clean HTML reports in system temporary storage with bottom-placed accordions."""
@@ -791,7 +793,7 @@ class ReportGenerator:
         transcript_buffer: List[UtteranceEntry],
         audit_results: List[Dict[str, Any]],
     ) -> Optional[Path]:
-        """Generates a validated log ZIP archive in ../Troubleshooting."""
+        """Generates a validated troubleshooting ZIP archive in ../Troubleshooting including raw_transcript.txt."""
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         zip_filename = f"skills_assessment_logs_{timestamp_str}.zip"
         troubleshooting_dir = (Path.cwd().resolve().parent / "Troubleshooting").resolve()
@@ -804,11 +806,15 @@ class ReportGenerator:
                 f"'{troubleshooting_dir}': {err}"
             ) from err
 
-        zip_path = troubleshooting_dir / zip_filename
+        zip_path = (troubleshooting_dir / zip_filename).resolve()
+        # path check place file in troublshooting dir
+        if zip_path.parent != troubleshooting_dir:
+            raise ValueError("Invalid troubleshooting archive path.")
+
         print(f"📦 Building log archive at: {zip_path}...")
 
         try:
-            if not html_report_path or not html_report_path.exists():
+            if not html_report_path or not html_report_path.is_file():
                 raise FileNotFoundError(
                     f"HTML Report Missing! Expected report at '{html_report_path}' before zipping."
                 )
@@ -816,13 +822,16 @@ class ReportGenerator:
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
                 zipf.write(html_report_path, arcname=html_report_path.name)
 
-                transcript_text = "\n".join(
-                    f"[{entry.timestamp}] {entry.text}" for entry in transcript_buffer
-                )
-                zipf.writestr("raw_transcript.txt", transcript_text or "No speech recorded.")
+                transcript_lines = [
+                    f"[{_sanitize_log_line(entry.timestamp)}] {_sanitize_log_line(entry.text)}"
+                    for entry in transcript_buffer
+                    if _sanitize_log_line(entry.text)
+                ]
+                transcript_text = "\n".join(transcript_lines) or "No speech recorded."
+                zipf.writestr("raw_transcript.txt", transcript_text.encode("utf-8"))
 
                 json_data = json.dumps(audit_results, indent=2)
-                zipf.writestr("evaluation_audit.json", json_data)
+                zipf.writestr("evaluation_audit.json", json_data.encode("utf-8"))
 
             if not zip_path.exists() or zip_path.stat().st_size == 0:
                 raise IOError(
@@ -832,7 +841,7 @@ class ReportGenerator:
             print(f"✅ ZIP log archive successfully created: {zip_path}\n")
             return zip_path
 
-        except (OSError, zipfile.BadZipFile, TypeError, FileNotFoundError) as err:
+        except (OSError, zipfile.BadZipFile, TypeError, FileNotFoundError, ValueError) as err:
             print(f"❌ [TROUBLESHOOTING ZIP ERROR] Failed to process troubleshooting file: {err}")
             raise
 
@@ -910,7 +919,6 @@ class SkillsAssessmentEngine:
                     ).strip()
 
                     if procedure_speech_before_stop:
-                        print(f'[{current_time}] HEARD: "{procedure_speech_before_stop}"')
                         transcript_buffer.append(
                             UtteranceEntry(
                                 timestamp=current_time,
@@ -920,10 +928,10 @@ class SkillsAssessmentEngine:
 
                     break
 
-                print(f'[{current_time}] HEARD: "{cleaned_spoken}"')
                 transcript_buffer.append(
                     UtteranceEntry(timestamp=current_time, text=cleaned_spoken)
                 )
+                print(f"[{current_time}] 📥 Speech segment captured.")
 
         except KeyboardInterrupt:
             sys.stdout.write("\r\033[K")
@@ -940,7 +948,6 @@ class SkillsAssessmentEngine:
                 ).strip()
                 if final_cleaned:
                     current_time = datetime.now().strftime("%H:%M:%S")
-                    print(f'[{current_time}] HEARD (Buffer Flush): "{final_cleaned}"')
                     transcript_buffer.append(
                         UtteranceEntry(timestamp=current_time, text=final_cleaned)
                     )
@@ -967,31 +974,6 @@ class SkillsAssessmentEngine:
                     )
                 except Exception as zip_err:
                     print(f"⚠️ Could not save Troubleshooting ZIP archive: {zip_err}")
-
-
-SAMPLE_RUBRIC_CONFIG = {
-    "title": "Bedside Nursing Hand Hygiene & Safety Evaluation",
-    "summary": "Standard procedure for hand hygiene and bedside safety.",
-    "citations": "CDC Guidelines for Hand Hygiene in Healthcare Settings.",
-    "version": "1.0",
-    "steps": [
-        {
-            "desc": "Verify healthcare provider orders and hospital policy.",
-            "rationale": "1. Scope of Practice & Legal Authority → NCSBN Model Act & Rules: Standardizes nursing interventions.",
-            "keywords": {
-                "Order Verification": ["verify", "orders", "policy"],
-            },
-        },
-        {
-            "desc": "Gather all needed equipment and check expiration dates.",
-            "rationale": "1. Preparation & Procedure Safety → Reduces interruptions during patient care.",
-            "keywords": {
-                "Equipment": ["gather", "equipment", "supplies"],
-                "Expirations": ["expiration", "dates"],
-            },
-        },
-    ],
-}
 
 
 def resolve_config_path(target_config: str) -> Optional[Path]:
@@ -1036,31 +1018,32 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     target_config = args.flagged_config or args.positional_config
-    active_config = None
+    if not target_config:
+        print(
+            "❌ Config file required: Pass a rubric JSON path via '-c <path>' or as a positional argument."
+        )
+        sys.exit(1)
 
-    if target_config:
-        config_path = resolve_config_path(target_config)
+    config_path = resolve_config_path(target_config)
+    active_config: Optional[Dict[str, Any]] = None
 
-        if config_path and config_path.exists():
-            print(f"📄 Loading rubric configuration: {config_path}")
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    active_config = json.load(f)
-            except json.JSONDecodeError as err:
-                print(f"❌ Invalid JSON syntax in '{config_path.name}': {err}")
-                sys.exit(1)
-        else:
-            cwd_dir = Path.cwd().resolve()
-            available_json = [p.name for p in cwd_dir.rglob("*.json")][:10]
-            print(
-                f"❌ Config file error: Could not locate '{target_config}'.\n"
-                f"   Searched in: {cwd_dir}\n"
-                f"   JSON files found nearby: {available_json if available_json else 'None'}"
-            )
+    if config_path and config_path.is_file():
+        print(f"📄 Loading rubric configuration: {config_path}")
+        try:
+            with config_path.open("r", encoding="utf-8") as handle:
+                active_config = json.load(handle)
+        except json.JSONDecodeError as err:
+            print(f"❌ Invalid JSON syntax in '{config_path.name}': {err}")
             sys.exit(1)
     else:
-        print("ℹ️ No JSON configuration passed. Using default test rubric.")
-        active_config = SAMPLE_RUBRIC_CONFIG
+        cwd_dir = Path.cwd().resolve()
+        available_json = [p.name for p in cwd_dir.rglob("*.json")][:10]
+        print(
+            f"❌ Config file error: Could not locate '{target_config}'.\n"
+            f"   Searched in: {cwd_dir}\n"
+            f"   JSON files found nearby: {available_json if available_json else 'None'}"
+        )
+        sys.exit(1)
 
     engine = SkillsAssessmentEngine(config_data=active_config)
 
@@ -1068,7 +1051,6 @@ if __name__ == "__main__":
         print("❌ Config error: 0 procedure steps were found inside the loaded JSON file.")
         sys.exit(1)
 
-    # Enforce that no step/L[] is empty
     try:
         validate_no_empty_keywords(engine.procedure_steps)
     except ValueError as err:
