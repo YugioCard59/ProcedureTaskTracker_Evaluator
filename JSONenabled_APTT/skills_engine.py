@@ -41,6 +41,13 @@ class UtteranceEntry:
     text: str
 
 
+def format_skill_display_name(config_path: Path) -> str:
+    """Returns a clean skill label from a rubric filename without exposing extensions or paths."""
+    stem = config_path.stem.strip()
+    cleaned = re.sub(r"[_-]+", " ", stem)
+    return " ".join(cleaned.split()) or "Clinical Skill"
+
+
 def clean_text_for_matching(text: str) -> str:
     """Strips punctuation, hyphens, and normalizes STT phonetic variations for keyword matching."""
     cleaned = text.lower()
@@ -491,7 +498,8 @@ class ProcedureStepEvaluator:
                 "feedback": "No audio input captured during assessment.",
             })
 
-# helper function for ReportGenerator, called inside ReportGenerator.create_zip_log when formatting transcript_lines for raw_transcripts.txt for troubleshooting
+
+# Sanitize raw speech lines before writing troubleshooting logs.
 def _sanitize_log_line(text: str) -> str:
     """Removes control characters and normalizes whitespace for safe plain-text log output."""
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
@@ -807,7 +815,7 @@ class ReportGenerator:
             ) from err
 
         zip_path = (troubleshooting_dir / zip_filename).resolve()
-        # path check place file in troublshooting dir
+        # Ensure the output archive path never escapes the Troubleshooting directory.
         if zip_path.parent != troubleshooting_dir:
             raise ValueError("Invalid troubleshooting archive path.")
 
