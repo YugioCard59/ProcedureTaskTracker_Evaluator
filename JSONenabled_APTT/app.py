@@ -19,21 +19,18 @@ from skills_engine import (
     validate_no_empty_keywords,
 )
 
-# format_skill_display_name and validate_no_empty_keywords are skills_engine.py helper functions
 app = FastAPI(title="Clinical Skills Assessment Server")
 
-# configuration lookup constants
 DEFAULT_CONFIG_ENV_VAR = "SKILLS_RUBRIC_CONFIG"
 CONFIGS_DIR_NAME = "configs"
 
 # Store active skill selection and latest report path on the server
-# tracks the currently selected rubric file and most recent HTML report
 latest_report_path: Path | None = None
 selected_config_path: Path | None = None
 _shutdown_started = False
 _shutdown_lock = threading.Lock()
 
-# Pydantic schema enforcing /select-skill receives a JSON payload with a skill_id string
+
 class SkillSelectionRequest(BaseModel):
     skill_id: str
 
@@ -51,34 +48,25 @@ def _is_valid_rubric_payload(data: object) -> bool:
     except Exception:
         return False
 
-# checks three base locations (script's dict, cwd, and parent dir) for 
+
 def _get_configs_directories() -> list[Path]:
-    """Returns existing configs/ directories without scanning outside them."""
-    base_dirs = [
-        Path(__file__).resolve().parent,
-        Path.cwd().resolve(),
-        Path.cwd().resolve().parent,
-    ]
-    found_dirs: list[Path] = []
-    seen_dirs: set[Path] = set()
-
-    for base in base_dirs:
-        candidate_dir = (base / CONFIGS_DIR_NAME).resolve()
-        if candidate_dir in seen_dirs:
-            continue
-        seen_dirs.add(candidate_dir)
-        if candidate_dir.is_dir():
-            found_dirs.append(candidate_dir)
-
-    return found_dirs
+    """Returns the configs/ directory in the current working directory if it exists."""
+    candidate_dir = (Path.cwd().resolve() / CONFIGS_DIR_NAME).resolve()
+    return [candidate_dir] if candidate_dir.is_dir() else []
 
 
 def discover_skill_rubrics() -> list[dict[str, str]]:
     """Reads only .json rubric files inside the configs/ directory."""
+    configs_dirs = _get_configs_directories()
+    if not configs_dirs:
+        raise FileNotFoundError(
+            f"Required '{CONFIGS_DIR_NAME}/' directory not found in current working directory."
+        )
+
     seen_files: set[Path] = set()
     skills: list[dict[str, str]] = []
 
-    for configs_dir in _get_configs_directories():
+    for configs_dir in configs_dirs:
         for candidate in sorted(configs_dir.glob("*.json")):
             resolved = candidate.resolve()
             if resolved.parent != configs_dir or resolved in seen_files or not resolved.is_file():
@@ -124,6 +112,11 @@ def load_configured_rubric() -> dict:
     """Loads and validates only the chosen .json rubric file from configs/."""
     global selected_config_path
 
+    if not _get_configs_directories():
+        raise FileNotFoundError(
+            f"Required '{CONFIGS_DIR_NAME}/' directory not found in current working directory."
+        )
+
     if selected_config_path and selected_config_path.is_file() and selected_config_path.suffix.lower() == ".json":
         with selected_config_path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -139,16 +132,16 @@ def load_configured_rubric() -> dict:
             if _is_valid_rubric_payload(data):
                 selected_config_path = resolved_env
                 return data
-
+    # scans configs/*.json
     available_skills = discover_skill_rubrics()
     if not available_skills:
         raise FileNotFoundError(
-            "No valid .json skill rubrics were found in the configs/ directory."
+            f"No valid .json skill rubrics were found in '{CONFIGS_DIR_NAME}/'."
         )
-
+    # validates user-supplied skill_id and prevents symlink escapes using .resolve()
     default_path = _resolve_allowed_skill_path(available_skills[0]["id"])
     if not default_path:
-        raise FileNotFoundError("Unable to resolve default skill rubric in configs/.")
+        raise FileNotFoundError(f"Unable to resolve default skill rubric in '{CONFIGS_DIR_NAME}/'.")
 
     selected_config_path = default_path
     with default_path.open("r", encoding="utf-8") as handle:
@@ -170,7 +163,7 @@ def schedule_server_shutdown(delay_seconds: float = 0.8) -> None:
     timer.daemon = True
     timer.start()
 
-
+# serilializes payload to JSON and sends it over WebSocket, catching WebSocketDisconnect and RuntimeError where dropped connects do not raise unhandled exceptions
 async def safe_ws_send(websocket: WebSocket, payload: dict) -> bool:
     """Sends JSON over WebSocket if still connected."""
     try:
@@ -181,6 +174,8 @@ async def safe_ws_send(websocket: WebSocket, payload: dict) -> bool:
 
 
 # HTML Frontend served directly by FastAPI (hides file formats/paths and raw speech-to-text)
+# renders single page UI to choose a skill and start/stop assessment. Skills HTML DOM function loadSkills(skillId), toggleSession() opens WebSocket
+# instantiates SkillsAssessmentEngine and VADAudioTranscriber
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -364,7 +359,10 @@ async def get_index() -> str:
 @app.get("/skills")
 async def get_skills() -> dict:
     global selected_config_path
-    skills = discover_skill_rubrics()
+    try:
+        skills = discover_skill_rubrics()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     if not selected_config_path and skills:
         resolved_default = _resolve_allowed_skill_path(skills[0]["id"])
         if resolved_default:
@@ -378,6 +376,11 @@ async def get_skills() -> dict:
 @app.post("/select-skill")
 async def select_skill(req: SkillSelectionRequest) -> dict:
     global selected_config_path
+    if not _get_configs_directories():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Required '{CONFIGS_DIR_NAME}/' directory not found in current working directory.",
+        )
     resolved = _resolve_allowed_skill_path(req.skill_id)
     if not resolved:
         raise HTTPException(status_code=404, detail="Selected skill is not available.")
@@ -404,6 +407,14 @@ async def websocket_assessment(websocket: WebSocket) -> None:
 
     try:
         active_config = load_configured_rubric()
+    except FileNotFoundError as exc:
+        await safe_ws_send(websocket, {
+            "type": "error",
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "message": f"FileNotFoundError: {exc}",
+        })
+        await websocket.close(code=1008)
+        return
     except Exception as exc:
         await safe_ws_send(websocket, {
             "type": "error",
@@ -433,6 +444,7 @@ async def websocket_assessment(websocket: WebSocket) -> None:
 
     try:
         while True:
+            # stop program flags detected via regex
             spoken_text = await asyncio.to_thread(transcriber.get_speech_utterance, 0.3)
             current_time = datetime.now().strftime("%H:%M:%S")
 
@@ -479,7 +491,7 @@ async def websocket_assessment(websocket: WebSocket) -> None:
         if should_shutdown_server:
             schedule_server_shutdown(delay_seconds=0.8)
 
-
+# launches Uvicorn
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
