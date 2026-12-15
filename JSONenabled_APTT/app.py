@@ -1,3 +1,10 @@
+# /* *************************************************
+#        MODULE IMPORTS & APPLICATION SETUP
+#
+#        @note: Loads FastAPI web server utilities, Pydantic data
+#        validation, async/threading helpers, path security tools,
+#        and the local clinical skills evaluation engine.
+# - ************************************************* */
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel
@@ -19,6 +26,26 @@ from skills_engine import (
     validate_no_empty_keywords,
 )
 
+# /* *************************************************
+#        GLOBAL STATE & CONFIGURATION VARIABLES
+#
+#        @note:
+#        - app: The main FastAPI web server instance that listens for
+#          browser requests (GET, POST, and WebSocket).
+#        - DEFAULT_CONFIG_ENV_VAR ("SKILLS_RUBRIC_CONFIG"): An optional
+#          operating system environment variable. If set before running
+#          the server (e.g., export SKILLS_RUBRIC_CONFIG=iv_start.json),
+#          the server uses that file as the default skill rubric instead
+#          of picking the first file alphabetically.
+#        - CONFIGS_DIR_NAME ("configs"): The folder name in the current
+#          working directory where all skill rubric .json files live.
+#        - latest_report_path: Tracks the file path of the most recently
+#          generated HTML evaluation report so GET /report-view can display it.
+#        - selected_config_path: Remembers which rubric .json file the user
+#          picked in the dropdown (updated via POST /select-skill).
+#        - _shutdown_started & _shutdown_lock: Thread-safe guard ensuring
+#          the server only triggers its auto-exit timer once when stopped.
+# - ************************************************* */
 app = FastAPI(title="Clinical Skills Assessment Server")
 
 DEFAULT_CONFIG_ENV_VAR = "SKILLS_RUBRIC_CONFIG"
@@ -31,10 +58,28 @@ _shutdown_started = False
 _shutdown_lock = threading.Lock()
 
 
+# /* *************************************************
+#        SKILL SELECTION REQUEST MODEL
+#
+#        @param skill_id (str): Filename of the chosen rubric (e.g., "hand_hygiene.json")
+#        @note: Used by FastAPI when the browser sends a POST request to
+#        /select-skill. Pydantic automatically checks that the incoming JSON
+#        body contains a valid string field named "skill_id".
+# - ************************************************* */
 class SkillSelectionRequest(BaseModel):
     skill_id: str
 
 
+# /* *************************************************
+#        VALIDATE RUBRIC PAYLOAD
+#
+#        @param data (object): Parsed JSON content loaded from a file
+#        @return bool: True if the JSON is a valid skill rubric with steps
+#                      and non-empty keywords; False otherwise
+#        @note: Tests a single JSON dictionary by passing it into a preview
+#        instance of SkillsAssessmentEngine and checking that at least one
+#        procedure step exists and no keyword list is empty.
+# - ************************************************* */
 def _is_valid_rubric_payload(data: object) -> bool:
     """Checks whether parsed JSON has valid procedure steps and non-empty keywords."""
     if not isinstance(data, dict):
@@ -49,12 +94,32 @@ def _is_valid_rubric_payload(data: object) -> bool:
         return False
 
 
+# /* *************************************************
+#        GET CONFIGS DIRECTORIES
+#
+#        @return list[Path]: A list containing the resolved path to ./configs
+#                            if it exists in the current working directory,
+#                            or an empty list [] if missing
+#        @note: Looks strictly inside the current working directory (Path.cwd())
+#        for the folder specified by CONFIGS_DIR_NAME ("configs").
+# - ************************************************* */
 def _get_configs_directories() -> list[Path]:
     """Returns the configs/ directory in the current working directory if it exists."""
     candidate_dir = (Path.cwd().resolve() / CONFIGS_DIR_NAME).resolve()
     return [candidate_dir] if candidate_dir.is_dir() else []
 
 
+# /* *************************************************
+#        DISCOVER SKILL RUBRICS
+#
+#        @return list[dict[str, str]]: List of skill objects, each containing
+#                "id" (exact filename, e.g., "iv_care.json") and
+#                "label" (clean display name without .json, e.g., "Iv Care")
+#        @raises FileNotFoundError: If the configs/ folder does not exist
+#        @note: Scans configs/*.json, ignores non-.json files (such as .md),
+#        verifies each file stays inside configs/ (preventing symlink escapes),
+#        validates its rubric structure, and builds the dropdown list.
+# - ************************************************* */
 def discover_skill_rubrics() -> list[dict[str, str]]:
     """Reads only .json rubric files inside the configs/ directory."""
     configs_dirs = _get_configs_directories()
@@ -67,6 +132,7 @@ def discover_skill_rubrics() -> list[dict[str, str]]:
     skills: list[dict[str, str]] = []
 
     for configs_dir in configs_dirs:
+        # scans configs/*.json
         for candidate in sorted(configs_dir.glob("*.json")):
             resolved = candidate.resolve()
             if resolved.parent != configs_dir or resolved in seen_files or not resolved.is_file():
@@ -88,6 +154,16 @@ def discover_skill_rubrics() -> list[dict[str, str]]:
     return skills
 
 
+# /* *************************************************
+#        RESOLVE ALLOWED SKILL PATH
+#
+#        @param skill_id (str): Filename requested by the user or environment
+#        @return Path | None: Resolved Path inside configs/ if valid and safe;
+#                             None if invalid, missing, or outside configs/
+#        @note: Validates user-supplied skill_id and prevents directory
+#        traversal (e.g., "../secret.json") or symlink escapes using .resolve()
+#        and checking that candidate.parent == configs_dir.
+# - ************************************************* */
 def _resolve_allowed_skill_path(skill_id: str) -> Path | None:
     """Resolves skill_id strictly to a matching .json file inside configs/."""
     clean_name = Path(str(skill_id or "")).name
@@ -108,6 +184,16 @@ def _resolve_allowed_skill_path(skill_id: str) -> Path | None:
     return None
 
 
+# /* *************************************************
+#        LOAD CONFIGURED RUBRIC
+#
+#        @return dict: Parsed and validated rubric dictionary ready for evaluation
+#        @raises FileNotFoundError: If configs/ or valid .json rubrics are missing
+#        @note: Determines which skill rubric to run in priority order:
+#        1) selected_config_path chosen by the user in the UI dropdown
+#        2) SKILLS_RUBRIC_CONFIG environment variable (if set)
+#        3) The first valid .json rubric discovered in configs/
+# - ************************************************* */
 def load_configured_rubric() -> dict:
     """Loads and validates only the chosen .json rubric file from configs/."""
     global selected_config_path
@@ -132,12 +218,14 @@ def load_configured_rubric() -> dict:
             if _is_valid_rubric_payload(data):
                 selected_config_path = resolved_env
                 return data
+
     # scans configs/*.json
     available_skills = discover_skill_rubrics()
     if not available_skills:
         raise FileNotFoundError(
             f"No valid .json skill rubrics were found in '{CONFIGS_DIR_NAME}/'."
         )
+
     # validates user-supplied skill_id and prevents symlink escapes using .resolve()
     default_path = _resolve_allowed_skill_path(available_skills[0]["id"])
     if not default_path:
@@ -148,6 +236,16 @@ def load_configured_rubric() -> dict:
         return json.load(handle)
 
 
+# /* *************************************************
+#        SCHEDULE SERVER SHUTDOWN
+#
+#        @param delay_seconds (float): Seconds to wait before terminating
+#                                      (default 0.8s so final WS message sends)
+#        @return None
+#        @note: Uses a thread-safe lock (_shutdown_lock) and background timer
+#        to call os._exit(0) after the assessment finishes, freeing RAM and CPU
+#        instead of leaving Uvicorn idling in the background.
+# - ************************************************* */
 def schedule_server_shutdown(delay_seconds: float = 0.8) -> None:
     """Stops the Uvicorn server process cleanly after the final response is sent."""
     global _shutdown_started
@@ -163,7 +261,17 @@ def schedule_server_shutdown(delay_seconds: float = 0.8) -> None:
     timer.daemon = True
     timer.start()
 
-# serilializes payload to JSON and sends it over WebSocket, catching WebSocketDisconnect and RuntimeError where dropped connects do not raise unhandled exceptions
+
+# /* *************************************************
+#        SAFE WEBSOCKET SEND
+#
+#        @param websocket (WebSocket): Active client WebSocket connection
+#        @param payload (dict): JSON-serializable message dictionary
+#        @return bool: True if delivered successfully; False if disconnected
+#        @note: Serializes payload to JSON and sends it over WebSocket,
+#        catching WebSocketDisconnect and RuntimeError so dropped connections
+#        do not raise unhandled exceptions.
+# - ************************************************* */
 async def safe_ws_send(websocket: WebSocket, payload: dict) -> bool:
     """Sends JSON over WebSocket if still connected."""
     try:
@@ -173,9 +281,18 @@ async def safe_ws_send(websocket: WebSocket, payload: dict) -> bool:
         return False
 
 
-# HTML Frontend served directly by FastAPI (hides file formats/paths and raw speech-to-text)
-# renders single page UI to choose a skill and start/stop assessment. Skills HTML DOM function loadSkills(skillId), toggleSession() opens WebSocket
-# instantiates SkillsAssessmentEngine and VADAudioTranscriber
+# /* *************************************************
+#        FRONTEND HTML & JAVASCRIPT TEMPLATE
+#
+#        @note: HTML Frontend served directly by FastAPI on GET /
+#        (hides file formats/paths and raw speech-to-text from the user).
+#        - Renders a single-page UI to choose a skill and start/stop assessment.
+#        - JS loadSkills() triggers GET /skills on page load to populate the dropdown.
+#        - JS chooseSkill(skillId) triggers POST /select-skill when the user picks
+#          an option from the dropdown.
+#        - JS toggleSession() opens a WebSocket (/ws-assessment) to stream audio
+#          evaluation and opens GET /report-view in a new tab upon completion.
+# - ************************************************* */
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -351,11 +468,29 @@ HTML_TEMPLATE = """
 """
 
 
+# /* *************************************************
+#        HTTP GET / (HOME PAGE)
+#
+#        @return str: Rendered HTML_TEMPLATE web page
+#        @note: HTTP GET is used when the browser simply fetches or
+#        reads data without changing server state. When you navigate to
+#        http://127.0.0.1:8000/ in your browser, it sends a GET request
+#        here to load the assessment portal interface.
+# - ************************************************* */
 @app.get("/", response_class=HTMLResponse)
 async def get_index() -> str:
     return HTML_TEMPLATE
 
 
+# /* *************************************************
+#        HTTP GET /skills (LIST AVAILABLE RUBRICS)
+#
+#        @return dict: {"active_skill_id": str, "skills": list[dict]}
+#        @raises HTTPException (404): If configs/ directory is missing
+#        @note: Triggered automatically via GET when the web page loads
+#        (inside JS loadSkills()). Reads available .json rubrics from
+#        configs/ so the dropdown menu can display clean skill titles.
+# - ************************************************* */
 @app.get("/skills")
 async def get_skills() -> dict:
     global selected_config_path
@@ -373,6 +508,17 @@ async def get_skills() -> dict:
     }
 
 
+# /* *************************************************
+#        HTTP POST /select-skill (SET ACTIVE SKILL)
+#
+#        @param req (SkillSelectionRequest): JSON body with {"skill_id": "..."}
+#        @return dict: Confirmation status, active_skill_id, and display label
+#        @raises HTTPException (404): If configs/ or the chosen skill is invalid
+#        @note: HTTP POST is used when the browser sends data to update
+#        state on the server. When the user selects a skill from the dropdown,
+#        JS chooseSkill() sends a POST request here so the server updates
+#        selected_config_path before the microphone assessment starts.
+# - ************************************************* */
 @app.post("/select-skill")
 async def select_skill(req: SkillSelectionRequest) -> dict:
     global selected_config_path
@@ -392,6 +538,15 @@ async def select_skill(req: SkillSelectionRequest) -> dict:
     }
 
 
+# /* *************************************************
+#        HTTP GET /report-view (DISPLAY FINAL REPORT)
+#
+#        @return FileResponse | HTMLResponse: Generated HTML evaluation report
+#                or a 404 message if no report exists yet
+#        @note: Triggered via GET in a new browser tab right after an
+#        assessment finishes (window.open('/report-view')) to display the
+#        step-by-step clinical evaluation breakdown.
+# - ************************************************* */
 @app.get("/report-view")
 async def view_report():
     global latest_report_path
@@ -400,6 +555,17 @@ async def view_report():
     return HTMLResponse("<h3>Report not found or session not completed yet.</h3>", status_code=404)
 
 
+# /* *************************************************
+#        WEBSOCKET /ws-assessment (LIVE AUDIO SESSION)
+#
+#        @param websocket (WebSocket): Two-way persistent client connection
+#        @return None
+#        @note: Opens when the user clicks "Start Assessment". Instantiates
+#        SkillsAssessmentEngine and VADAudioTranscriber to capture speech
+#        from the laptop microphone, detects "Stop Program" via regex or
+#        button disconnect, evaluates spoken steps against the rubric,
+#        generates the HTML report, and schedules server shutdown.
+# - ************************************************* */
 @app.websocket("/ws-assessment")
 async def websocket_assessment(websocket: WebSocket) -> None:
     await websocket.accept()
@@ -424,6 +590,7 @@ async def websocket_assessment(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
+    # Instantiates SkillsAssessmentEngine and VADAudioTranscriber
     engine = SkillsAssessmentEngine(config_data=active_config)
 
     transcriber = VADAudioTranscriber(
@@ -444,13 +611,13 @@ async def websocket_assessment(websocket: WebSocket) -> None:
 
     try:
         while True:
-            # stop program flags detected via regex
             spoken_text = await asyncio.to_thread(transcriber.get_speech_utterance, 0.3)
             current_time = datetime.now().strftime("%H:%M:%S")
 
             if spoken_text:
                 cleaned = spoken_text.strip()
                 if cleaned:
+                    # stop program flags detected via regex
                     if re.search(r"\bstop\s+program\b", cleaned, re.IGNORECASE):
                         sub_text = re.sub(r"\bstop\s+program\b", "", cleaned, flags=re.IGNORECASE).strip()
                         if sub_text:
@@ -491,7 +658,14 @@ async def websocket_assessment(websocket: WebSocket) -> None:
         if should_shutdown_server:
             schedule_server_shutdown(delay_seconds=0.8)
 
-# launches Uvicorn
+
+# /* *************************************************
+#        MAIN ENTRY POINT
+#
+#        @note: Launches Uvicorn bound strictly to localhost (127.0.0.1)
+#        on port 8000 with reload=False so a single server process runs
+#        and can cleanly shut down when the assessment finishes.
+# - ************************************************* */
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
