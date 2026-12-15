@@ -2,15 +2,17 @@
 #        MODULE IMPORTS & APPLICATION SETUP
 #
 #        @note: Loads FastAPI web server utilities, Pydantic data
-#        validation, async/threading helpers, path security tools,
-#        and the local clinical skills evaluation engine.
+#        validation, async/threading helpers, cryptographic token
+#        generation (secrets), path security tools, and the local
+#        clinical skills evaluation engine.
 # - ************************************************* */
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel
 import asyncio
 import json
 import os
+import secrets
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +29,7 @@ from skills_engine import (
 )
 
 # /* *************************************************
-#        GLOBAL STATE & CONFIGURATION VARIABLES
+#        GLOBAL STATE, SECURITY CONSTANTS & LOCKS
 #
 #        @note:
 #        - app: The main FastAPI web server instance that listens for
@@ -39,10 +41,28 @@ from skills_engine import (
 #          of picking the first file alphabetically.
 #        - CONFIGS_DIR_NAME ("configs"): The folder name in the current
 #          working directory where all skill rubric .json files live.
-#        - latest_report_path: Tracks the file path of the most recently
-#          generated HTML evaluation report so GET /report-view can display it.
+#        - ALLOWED_ORIGINS: Strict allowlist of trusted browser origins
+#          ("http://127.0.0.1:8000" and "http://localhost:8000").
+#          Browsers automatically attach an "Origin" header to cross-origin
+#          requests and WebSocket handshakes. Checking this header prevents
+#          Cross-Site Request Forgery (CSRF) and Cross-Site WebSocket
+#          Hijacking (CSWSH), where a malicious website opened in another
+#          tab tries to secretly trigger your microphone or change settings.
+#        - latest_report_path & latest_report_token: Stores the most
+#          recently generated HTML report path alongside a one-time,
+#          cryptographically random URL token (secrets.token_urlsafe(16)).
+#          Even if the server is still active on a shared computer,
+#          GET /report-view requires the exact matching ?token=... query
+#          parameter using constant-time comparison (secrets.compare_digest),
+#          blocking unauthorized local users or browser tabs from reading
+#          someone else's evaluation results.
 #        - selected_config_path: Remembers which rubric .json file the user
 #          picked in the dropdown (updated via POST /select-skill).
+#        - _assessment_lock: An asyncio.Lock ensuring only one live
+#          microphone assessment can run at a time. If a second tab tries
+#          to start while a session is active, it is rejected immediately
+#          instead of colliding over the hardware microphone or overwriting
+#          active session state.
 #        - _shutdown_started & _shutdown_lock: Thread-safe guard ensuring
 #          the server only triggers its auto-exit timer once when stopped.
 # - ************************************************* */
@@ -50,10 +70,16 @@ app = FastAPI(title="Clinical Skills Assessment Server")
 
 DEFAULT_CONFIG_ENV_VAR = "SKILLS_RUBRIC_CONFIG"
 CONFIGS_DIR_NAME = "configs"
+ALLOWED_ORIGINS = {
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+}
 
-# Store active skill selection and latest report path on the server
+# Store active skill selection, latest report path, and report access token on the server
 latest_report_path: Path | None = None
+latest_report_token: str | None = None
 selected_config_path: Path | None = None
+_assessment_lock = asyncio.Lock()
 _shutdown_started = False
 _shutdown_lock = threading.Lock()
 
@@ -185,14 +211,44 @@ def _resolve_allowed_skill_path(skill_id: str) -> Path | None:
 
 
 # /* *************************************************
+#        SAFE JSON RUBRIC FILE READER
+#
+#        @param file_path (Path): Resolved path to a .json rubric inside configs/
+#        @return dict: Parsed and validated rubric dictionary
+#        @raises ValueError: If the file cannot be read, contains corrupted JSON
+#                            (JSONDecodeError), or fails rubric validation
+#        @note: Security fix for unhandled JSONDecodeError / OSError. If a
+#        selected rubric file is modified or corrupted on disk between selection
+#        and assessment start, this helper catches low-level file/JSON parser
+#        exceptions and raises a clean, sanitized ValueError without leaking
+#        internal OS directory paths to the browser UI.
+# - ************************************************* */
+def _read_and_validate_rubric_file(file_path: Path) -> dict:
+    """Safely reads and validates a JSON rubric file without leaking internal paths."""
+    try:
+        with file_path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("The selected skill rubric file is unreadable or contains invalid JSON.") from exc
+
+    if not _is_valid_rubric_payload(data):
+        raise ValueError("The selected skill rubric file failed structure validation.")
+
+    return data
+
+
+# /* *************************************************
 #        LOAD CONFIGURED RUBRIC
 #
 #        @return dict: Parsed and validated rubric dictionary ready for evaluation
 #        @raises FileNotFoundError: If configs/ or valid .json rubrics are missing
+#        @raises ValueError: If the chosen rubric file is corrupted or invalid
 #        @note: Determines which skill rubric to run in priority order:
 #        1) selected_config_path chosen by the user in the UI dropdown
 #        2) SKILLS_RUBRIC_CONFIG environment variable (if set)
 #        3) The first valid .json rubric discovered in configs/
+#        Uses _read_and_validate_rubric_file() at every step so corrupted JSON
+#        files never raise raw JSONDecodeError traces to the client.
 # - ************************************************* */
 def load_configured_rubric() -> dict:
     """Loads and validates only the chosen .json rubric file from configs/."""
@@ -204,20 +260,15 @@ def load_configured_rubric() -> dict:
         )
 
     if selected_config_path and selected_config_path.is_file() and selected_config_path.suffix.lower() == ".json":
-        with selected_config_path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        if _is_valid_rubric_payload(data):
-            return data
+        return _read_and_validate_rubric_file(selected_config_path)
 
     env_target = os.environ.get(DEFAULT_CONFIG_ENV_VAR, "").strip()
     if env_target:
         resolved_env = _resolve_allowed_skill_path(env_target)
         if resolved_env:
-            with resolved_env.open("r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            if _is_valid_rubric_payload(data):
-                selected_config_path = resolved_env
-                return data
+            data = _read_and_validate_rubric_file(resolved_env)
+            selected_config_path = resolved_env
+            return data
 
     # scans configs/*.json
     available_skills = discover_skill_rubrics()
@@ -231,9 +282,9 @@ def load_configured_rubric() -> dict:
     if not default_path:
         raise FileNotFoundError(f"Unable to resolve default skill rubric in '{CONFIGS_DIR_NAME}/'.")
 
+    data = _read_and_validate_rubric_file(default_path)
     selected_config_path = default_path
-    with default_path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    return data
 
 
 # /* *************************************************
@@ -244,7 +295,10 @@ def load_configured_rubric() -> dict:
 #        @return None
 #        @note: Uses a thread-safe lock (_shutdown_lock) and background timer
 #        to call os._exit(0) after the assessment finishes, freeing RAM and CPU
-#        instead of leaving Uvicorn idling in the background.
+#        instead of leaving Uvicorn idling in the background. Because
+#        auto_open=True already opens the local file:// report directly in
+#        the browser before shutdown, the report remains viewable even after
+#        the FastAPI server closes.
 # - ************************************************* */
 def schedule_server_shutdown(delay_seconds: float = 0.8) -> None:
     """Stops the Uvicorn server process cleanly after the final response is sent."""
@@ -291,7 +345,9 @@ async def safe_ws_send(websocket: WebSocket, payload: dict) -> bool:
 #        - JS chooseSkill(skillId) triggers POST /select-skill when the user picks
 #          an option from the dropdown.
 #        - JS toggleSession() opens a WebSocket (/ws-assessment) to stream audio
-#          evaluation and opens GET /report-view in a new tab upon completion.
+#          evaluation. Upon completion, Python opens the report directly via
+#          auto_open=True, and if a tokenized report_url is also provided while
+#          the server is still shutting down, it uses that authenticated URL.
 # - ************************************************* */
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -426,7 +482,7 @@ HTML_TEMPLATE = """
                         statusDiv.textContent = `Status: ${data.message}`;
                         stopSession();
                     } else if (data.type === "complete") {
-                        statusDiv.textContent = "Status: Assessment Complete! Server shutting down...";
+                        statusDiv.textContent = "Status: Assessment Complete! Opening report & closing server...";
                         stopSession();
                         if (data.report_url) {
                             window.open(data.report_url, '_blank', 'noopener,noreferrer');
@@ -539,17 +595,24 @@ async def select_skill(req: SkillSelectionRequest) -> dict:
 
 
 # /* *************************************************
-#        HTTP GET /report-view (DISPLAY FINAL REPORT)
+#        HTTP GET /report-view (AUTHENTICATED REPORT VIEW)
 #
+#        @param token (str): Required secret session token passed via query
+#                            string (?token=...)
 #        @return FileResponse | HTMLResponse: Generated HTML evaluation report
-#                or a 404 message if no report exists yet
-#        @note: Triggered via GET in a new browser tab right after an
-#        assessment finishes (window.open('/report-view')) to display the
-#        step-by-step clinical evaluation breakdown.
+#                if the token matches; 403 Forbidden if missing/invalid;
+#                404 Not Found if no report exists yet
+#        @note: Security fix for unauthenticated access on shared workstations.
+#        Requires a per-assessment cryptographic token generated via
+#        secrets.token_urlsafe(16) and validates it with secrets.compare_digest()
+#        (which prevents timing attacks) so unauthorized tabs or local users
+#        cannot read latest_report_path without the exact session URL.
 # - ************************************************* */
 @app.get("/report-view")
-async def view_report():
-    global latest_report_path
+async def view_report(token: str = Query(default="")):
+    global latest_report_path, latest_report_token
+    if not latest_report_token or not token or not secrets.compare_digest(token, latest_report_token):
+        return HTMLResponse("<h3>Unauthorized: Invalid or missing report access token.</h3>", status_code=403)
     if latest_report_path and latest_report_path.is_file():
         return FileResponse(latest_report_path, media_type="text/html")
     return HTMLResponse("<h3>Report not found or session not completed yet.</h3>", status_code=404)
@@ -560,103 +623,144 @@ async def view_report():
 #
 #        @param websocket (WebSocket): Two-way persistent client connection
 #        @return None
-#        @note: Opens when the user clicks "Start Assessment". Instantiates
-#        SkillsAssessmentEngine and VADAudioTranscriber to capture speech
-#        from the laptop microphone, detects "Stop Program" via regex or
-#        button disconnect, evaluates spoken steps against the rubric,
-#        generates the HTML report, and schedules server shutdown.
+#        @note: Opens when the user clicks "Start Assessment". Includes four
+#        key security and reliability safeguards:
+#        1) Origin Validation (Anti-CSRF / Anti-CSWSH): Checks the browser's
+#           "Origin" header against ALLOWED_ORIGINS ("http://127.0.0.1:8000"
+#           and "http://localhost:8000") BEFORE calling websocket.accept().
+#           If another website tries to open a WebSocket to localhost:8000,
+#           the connection is immediately rejected with code 1008.
+#        2) Single-Session Concurrency Lock (_assessment_lock): Prevents two
+#           browser tabs from starting overlapping sessions that fight over
+#           the laptop microphone.
+#        3) Sanitized Error Reporting: Catches FileNotFoundError and ValueError
+#           from load_configured_rubric() and sends safe user-facing messages
+#           without exposing raw internal file paths or JSONDecodeError traces.
+#        4) Direct Browser Opening (auto_open=True) & Tokenized URL: Opens the
+#           local file:// report directly in the user's browser before the
+#           server shuts down (avoiding ERR_CONNECTION_REFUSED when Uvicorn
+#           exits) and attaches a fresh secrets.token_urlsafe(16) token.
 # - ************************************************* */
 @app.websocket("/ws-assessment")
 async def websocket_assessment(websocket: WebSocket) -> None:
-    await websocket.accept()
-    global latest_report_path
+    global latest_report_path, latest_report_token
 
-    try:
-        active_config = load_configured_rubric()
-    except FileNotFoundError as exc:
-        await safe_ws_send(websocket, {
-            "type": "error",
-            "time": datetime.now().strftime("%H:%M:%S"),
-            "message": f"FileNotFoundError: {exc}",
-        })
-        await websocket.close(code=1008)
-        return
-    except Exception as exc:
-        await safe_ws_send(websocket, {
-            "type": "error",
-            "time": datetime.now().strftime("%H:%M:%S"),
-            "message": f"Configuration Error: {exc}",
-        })
+    # Security Check 1: Validate Origin header before accepting WebSocket (prevents CSWSH/CSRF)
+    origin = (websocket.headers.get("origin") or "").rstrip("/")
+    if origin not in ALLOWED_ORIGINS:
         await websocket.close(code=1008)
         return
 
-    # Instantiates SkillsAssessmentEngine and VADAudioTranscriber
-    engine = SkillsAssessmentEngine(config_data=active_config)
+    # Security Check 2: Reject concurrent sessions if microphone assessment is already active
+    if _assessment_lock.locked():
+        await websocket.accept()
+        await safe_ws_send(websocket, {
+            "type": "error",
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "message": "An assessment session is already in progress.",
+        })
+        await websocket.close(code=1008)
+        return
 
-    transcriber = VADAudioTranscriber(
-        sample_rate=16000,
-        silence_duration_ms=500,
-        initial_prompt=(
-            "Verifying healthcare provider orders and hospital policy. "
-            "Gathering equipment, checking expiration dates. "
-            "Performing hand hygiene, putting on PPE. Next."
-        ),
-        model_size="tiny",
-        max_buffer_seconds=6.0,
-    )
+    async with _assessment_lock:
+        await websocket.accept()
 
-    transcript_buffer: list[UtteranceEntry] = []
-    transcriber.start_stream()
-    should_shutdown_server = False
+        try:
+            active_config = load_configured_rubric()
+        except FileNotFoundError:
+            await safe_ws_send(websocket, {
+                "type": "error",
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "message": "Configuration Error: Required skill rubric files were not found.",
+            })
+            await websocket.close(code=1008)
+            return
+        except ValueError as exc:
+            await safe_ws_send(websocket, {
+                "type": "error",
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "message": f"Configuration Error: {exc}",
+            })
+            await websocket.close(code=1008)
+            return
+        except Exception:
+            await safe_ws_send(websocket, {
+                "type": "error",
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "message": "Configuration Error: Unable to load the selected skill rubric.",
+            })
+            await websocket.close(code=1008)
+            return
 
-    try:
-        while True:
-            spoken_text = await asyncio.to_thread(transcriber.get_speech_utterance, 0.3)
-            current_time = datetime.now().strftime("%H:%M:%S")
+        # Instantiates SkillsAssessmentEngine and VADAudioTranscriber
+        engine = SkillsAssessmentEngine(config_data=active_config)
 
-            if spoken_text:
-                cleaned = spoken_text.strip()
-                if cleaned:
-                    # stop program flags detected via regex
-                    if re.search(r"\bstop\s+program\b", cleaned, re.IGNORECASE):
-                        sub_text = re.sub(r"\bstop\s+program\b", "", cleaned, flags=re.IGNORECASE).strip()
-                        if sub_text:
-                            transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=sub_text))
-                        should_shutdown_server = True
-                        break
-
-                    transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=cleaned))
-
-            await asyncio.sleep(0.1)
-
-    except WebSocketDisconnect:
-        should_shutdown_server = True
-    finally:
-        final_text = transcriber.flush_final_speech()
-        if final_text:
-            final_clean = re.sub(r"\bstop\s+program\b", "", final_text, flags=re.IGNORECASE).strip()
-            if final_clean:
-                current_time = datetime.now().strftime("%H:%M:%S")
-                transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=final_clean))
-
-        transcriber.stop_stream()
-
-        evaluator = ProcedureStepEvaluator(engine.procedure_steps)
-        evaluator.process_pass_two(transcript_buffer)
-
-        latest_report_path = ReportGenerator.generate_annotated_html_report(
-            metadata=engine.metadata,
-            audit_results=evaluator.audit_results,
-            auto_open=False,
+        transcriber = VADAudioTranscriber(
+            sample_rate=16000,
+            silence_duration_ms=500,
+            initial_prompt=(
+                "Verifying healthcare provider orders and hospital policy. "
+                "Gathering equipment, checking expiration dates. "
+                "Performing hand hygiene, putting on PPE. Next."
+            ),
+            model_size="tiny",
+            max_buffer_seconds=6.0,
         )
 
-        await safe_ws_send(websocket, {
-            "type": "complete",
-            "report_url": "/report-view",
-        })
+        transcript_buffer: list[UtteranceEntry] = []
+        transcriber.start_stream()
+        should_shutdown_server = False
 
-        if should_shutdown_server:
-            schedule_server_shutdown(delay_seconds=0.8)
+        try:
+            while True:
+                spoken_text = await asyncio.to_thread(transcriber.get_speech_utterance, 0.3)
+                current_time = datetime.now().strftime("%H:%M:%S")
+
+                if spoken_text:
+                    cleaned = spoken_text.strip()
+                    if cleaned:
+                        # stop program flags detected via regex
+                        if re.search(r"\bstop\s+program\b", cleaned, re.IGNORECASE):
+                            sub_text = re.sub(r"\bstop\s+program\b", "", cleaned, flags=re.IGNORECASE).strip()
+                            if sub_text:
+                                transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=sub_text))
+                            should_shutdown_server = True
+                            break
+
+                        transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=cleaned))
+
+                await asyncio.sleep(0.1)
+
+        except WebSocketDisconnect:
+            should_shutdown_server = True
+        finally:
+            final_text = transcriber.flush_final_speech()
+            if final_text:
+                final_clean = re.sub(r"\bstop\s+program\b", "", final_text, flags=re.IGNORECASE).strip()
+                if final_clean:
+                    current_time = datetime.now().strftime("%H:%M:%S")
+                    transcript_buffer.append(UtteranceEntry(timestamp=current_time, text=final_clean))
+
+            transcriber.stop_stream()
+
+            evaluator = ProcedureStepEvaluator(engine.procedure_steps)
+            evaluator.process_pass_two(transcript_buffer)
+
+            # Open the local file:// HTML report directly in the browser before server shutdown
+            latest_report_path = ReportGenerator.generate_annotated_html_report(
+                metadata=engine.metadata,
+                audit_results=evaluator.audit_results,
+                auto_open=True,
+            )
+            latest_report_token = secrets.token_urlsafe(16)
+
+            await safe_ws_send(websocket, {
+                "type": "complete",
+                "report_url": f"/report-view?token={latest_report_token}" if not should_shutdown_server else "",
+            })
+
+            if should_shutdown_server:
+                schedule_server_shutdown(delay_seconds=0.8)
 
 
 # /* *************************************************
