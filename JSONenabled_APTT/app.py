@@ -19,18 +19,21 @@ from skills_engine import (
     validate_no_empty_keywords,
 )
 
+# format_skill_display_name and validate_no_empty_keywords are skills_engine.py helper functions
 app = FastAPI(title="Clinical Skills Assessment Server")
 
+# configuration lookup constants
 DEFAULT_CONFIG_ENV_VAR = "SKILLS_RUBRIC_CONFIG"
 CONFIGS_DIR_NAME = "configs"
 
 # Store active skill selection and latest report path on the server
+# tracks the currently selected rubric file and most recent HTML report
 latest_report_path: Path | None = None
 selected_config_path: Path | None = None
 _shutdown_started = False
 _shutdown_lock = threading.Lock()
 
-
+# Pydantic schema enforcing /select-skill receives a JSON payload with a skill_id string
 class SkillSelectionRequest(BaseModel):
     skill_id: str
 
@@ -48,7 +51,7 @@ def _is_valid_rubric_payload(data: object) -> bool:
     except Exception:
         return False
 
-
+# checks three base locations (script's dict, cwd, and parent dir) for 
 def _get_configs_directories() -> list[Path]:
     """Returns existing configs/ directories without scanning outside them."""
     base_dirs = [
