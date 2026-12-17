@@ -24,6 +24,15 @@ import numpy as np
 import sounddevice as sd
 
 
+CONFIGS_DIR_NAME = "configs"
+TROUBLESHOOTING_DIR_NAME = "Troubleshooting"
+STOP_COMMAND_PATTERN = re.compile(r"\bstop\s+program\b", re.IGNORECASE)
+CITATION_HIGHLIGHT_PATTERN = re.compile(
+    r"(\b(?:NCSBN[^\n→–—]*|CDC[^\n→–—]*|The Joint Commission[^\n→–—]*|CLSI[^\n→–—]*)\b)",
+    re.IGNORECASE,
+)
+RATIONALE_LEAD_PATTERN = re.compile(r"^(\d+\.\s+[^→\:\n]+[→\:])")
+
 NURSING_INITIAL_PROMPT = (
     "Verifying healthcare provider orders and hospital policy. "
     "Gathering equipment, checking expiration dates. Performing hand hygiene, "
@@ -83,6 +92,18 @@ def get_prioritized_input_device() -> Tuple[Optional[int], str]:
     return None, "Default System Microphone"
 
 
+def _flatten_steps_from_list(items: Any, target_steps: List[Dict[str, Any]]) -> None:
+    """Flattens nested list/dict step collections into a single step list."""
+    if isinstance(items, list):
+        for sub in items:
+            _flatten_steps_from_list(sub, target_steps)
+    elif isinstance(items, dict):
+        if "steps" in items and isinstance(items["steps"], list):
+            target_steps.extend(items["steps"])
+        else:
+            target_steps.append(items)
+
+
 def extract_normalized_steps(config_data: Any) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
     """Extracts metadata dictionary and unified procedure steps list regardless of input schema layout."""
     metadata = {
@@ -105,22 +126,11 @@ def extract_normalized_steps(config_data: Any) -> Tuple[Dict[str, str], List[Dic
             extracted_steps = config_data["steps"]
         elif "sections" in config_data and isinstance(config_data["sections"], list):
             for sec in config_data["sections"]:
-                if isinstance(sec, dict) and "steps" in sec:
+                if isinstance(sec, dict) and "steps" in sec and isinstance(sec["steps"], list):
                     extracted_steps.extend(sec["steps"])
 
     elif isinstance(config_data, list):
-
-        def flatten(item: Any) -> None:
-            if isinstance(item, list):
-                for sub in item:
-                    flatten(sub)
-            elif isinstance(item, dict):
-                if "steps" in item and isinstance(item["steps"], list):
-                    extracted_steps.extend(item["steps"])
-                else:
-                    extracted_steps.append(item)
-
-        flatten(config_data)
+        _flatten_steps_from_list(config_data, extracted_steps)
 
     return metadata, extracted_steps
 
@@ -168,23 +178,14 @@ def format_rationale_html(raw_rationale: str) -> str:
             continue
 
         escaped = html.escape(clean_item)
-
-        highlight_pattern = (
-            r"(\b(?:NCSBN[^\n→–—]*|CDC[^\n→–—]*|The Joint Commission[^\n→–—]*|CLSI[^\n→–—]*)\b)"
-        )
-        escaped = re.sub(
-            highlight_pattern,
+        escaped = CITATION_HIGHLIGHT_PATTERN.sub(
             r'<span class="citation-tag">\1</span>',
             escaped,
-            flags=re.IGNORECASE,
         )
-
-        escaped = re.sub(
-            r"^(\d+\.\s+[^→\:\n]+[→\:])",
+        escaped = RATIONALE_LEAD_PATTERN.sub(
             r"<strong>\1</strong>",
             escaped,
         )
-
         formatted_blocks.append(f'<div class="rationale-item">{escaped}</div>')
 
     return "".join(formatted_blocks)
@@ -387,34 +388,19 @@ class ProcedureStepEvaluator:
             if idx < len(segments):
                 assigned_segment = segments[idx]
                 timestamp = transcript_buffer[min(idx, len(transcript_buffer) - 1)].timestamp
-            else:
-                assigned_segment = ""
-                timestamp = transcript_buffer[-1].timestamp if transcript_buffer else "00:00:00"
-
-            if assigned_segment:
                 eval_outcome = self._evaluate_rubric_levels(step_config, assigned_segment)
 
                 if eval_outcome["status"] == "COMPLETE":
                     status = "COMPLETE"
                     feedback = eval_outcome["feedback"]
+                elif self._matched_in_other_segment(step_config, segments, idx):
+                    status = "OUT OF ORDER"
+                    feedback = "Step keywords spoken out of sequence. " + eval_outcome["feedback"]
                 else:
-                    matched_other_seg = False
-                    for other_idx, other_seg in enumerate(segments):
-                        if other_idx != idx:
-                            other_eval = self._evaluate_rubric_levels(step_config, other_seg)
-                            if other_eval["status"] == "COMPLETE":
-                                matched_other_seg = True
-                                break
-
-                    if matched_other_seg:
-                        status = "OUT OF ORDER"
-                        feedback = (
-                            "Step keywords spoken out of sequence. " + eval_outcome["feedback"]
-                        )
-                    else:
-                        status = "INCOMPLETE"
-                        feedback = eval_outcome["feedback"]
+                    status = "INCOMPLETE"
+                    feedback = eval_outcome["feedback"]
             else:
+                timestamp = transcript_buffer[-1].timestamp if transcript_buffer else "00:00:00"
                 status = "SKIPPED"
                 feedback = "Step skipped or no speech recorded for this segment."
 
@@ -427,61 +413,82 @@ class ProcedureStepEvaluator:
                 "feedback": feedback,
             })
 
+    def _matched_in_other_segment(
+        self,
+        step_config: Dict[str, Any],
+        segments: List[str],
+        current_idx: int,
+    ) -> bool:
+        """Checks whether a step's criteria were satisfied in a different transcript segment."""
+        for other_idx, other_seg in enumerate(segments):
+            if other_idx != current_idx:
+                other_eval = self._evaluate_rubric_levels(step_config, other_seg)
+                if other_eval["status"] == "COMPLETE":
+                    return True
+        return False
+
+    @staticmethod
+    def _format_incomplete_feedback(satisfied: int, total: int, missed_items: List[str]) -> str:
+        """Formats standardized feedback lines for incomplete step evaluations."""
+        lines = [f"Incomplete ({satisfied}/{total} criteria met):"]
+        for i, reason in enumerate(missed_items, 1):
+            lines.append(f"{i}. {reason}")
+        return "\n".join(lines)
+
+    def _evaluate_keyword_collection(
+        self,
+        clean_spoken: str,
+        groups: List[Tuple[str, List[str]]],
+        single_item_mode: bool = False,
+    ) -> Dict[str, str]:
+        """Evaluates a list of `(label, phrase_list)` criteria against normalized spoken text."""
+        satisfied = 0
+        total = len(groups)
+        missed_items: List[str] = []
+
+        for label, kw_group in groups:
+            matched = any(
+                clean_text_for_matching(str(kw)) in clean_spoken
+                for kw in kw_group
+                if str(kw).strip()
+            )
+            if matched:
+                satisfied += 1
+            elif single_item_mode:
+                missed_items.append(f"Missing phrase: '{label}'")
+            else:
+                sample_kw = kw_group[0] if kw_group else "key phrase"
+                missed_items.append(f"Missing required phrase (e.g. '{sample_kw}')")
+
+        if satisfied == total:
+            return {"status": "COMPLETE", "feedback": "All required criteria met for this step."}
+
+        return {
+            "status": "INCOMPLETE",
+            "feedback": self._format_incomplete_feedback(satisfied, total, missed_items),
+        }
+
     def _evaluate_rubric_levels(self, step_config: Dict[str, Any], text: str) -> Dict[str, str]:
         """Evaluates step and produces anonymized feedback showing sample phrases without exposing levels."""
         clean_spoken = clean_text_for_matching(text)
         keywords_field = step_config.get("keywords") or step_config.get("levels") or {}
 
-        missed_rationales: List[str] = []
-
         if isinstance(keywords_field, dict) and keywords_field:
-            satisfied = 0
-            active_levels = {k: v for k, v in keywords_field.items() if v}
-            total = len(active_levels)
+            active_groups: List[Tuple[str, List[str]]] = []
+            for level_name, kw_group in keywords_field.items():
+                if not kw_group:
+                    continue
+                normalized_group = [kw_group] if isinstance(kw_group, str) else list(kw_group)
+                active_groups.append((str(level_name), normalized_group))
 
-            if total == 0:
+            if not active_groups:
                 return {"status": "COMPLETE", "feedback": "All required criteria met for this step."}
 
-            for level_name, kw_group in active_levels.items():
-                if isinstance(kw_group, str):
-                    kw_group = [kw_group]
+            return self._evaluate_keyword_collection(clean_spoken, active_groups, single_item_mode=False)
 
-                matched = any(
-                    clean_text_for_matching(kw) in clean_spoken for kw in kw_group if str(kw).strip()
-                )
-                if matched:
-                    satisfied += 1
-                else:
-                    sample_kw = kw_group[0] if kw_group else "key phrase"
-                    missed_rationales.append(f"Missing required phrase (e.g. '{sample_kw}')")
-
-            if satisfied == total:
-                return {"status": "COMPLETE", "feedback": "All required criteria met for this step."}
-
-            feedback_lines = [f"Incomplete ({satisfied}/{total} criteria met):"]
-            for i, reason in enumerate(missed_rationales, 1):
-                feedback_lines.append(f"{i}. {reason}")
-
-            return {"status": "INCOMPLETE", "feedback": "\n".join(feedback_lines)}
-
-        elif isinstance(keywords_field, list) and keywords_field:
-            satisfied = 0
-            total = len(keywords_field)
-
-            for kw in keywords_field:
-                if clean_text_for_matching(str(kw)) in clean_spoken:
-                    satisfied += 1
-                else:
-                    missed_rationales.append(f"Missing phrase: '{kw}'")
-
-            if satisfied == total:
-                return {"status": "COMPLETE", "feedback": "All required criteria met for this step."}
-
-            feedback_lines = [f"Incomplete ({satisfied}/{total} criteria met):"]
-            for i, reason in enumerate(missed_rationales, 1):
-                feedback_lines.append(f"{i}. {reason}")
-
-            return {"status": "INCOMPLETE", "feedback": "\n".join(feedback_lines)}
+        if isinstance(keywords_field, list) and keywords_field:
+            list_groups = [(str(kw), [str(kw)]) for kw in keywords_field]
+            return self._evaluate_keyword_collection(clean_spoken, list_groups, single_item_mode=True)
 
         return {"status": "COMPLETE", "feedback": "All required criteria met for this step."}
 
@@ -499,14 +506,65 @@ class ProcedureStepEvaluator:
             })
 
 
-# Sanitize raw speech lines before writing troubleshooting logs.
 def _sanitize_log_line(text: str) -> str:
     """Removes control characters and normalizes whitespace for safe plain-text log output."""
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
 
 
+def _resolve_safe_troubleshooting_dir() -> Path:
+    """Resolves and validates the Troubleshooting directory beside the working directory."""
+    cwd_resolved = Path.cwd().resolve()
+    parent_resolved = cwd_resolved.parent.resolve()
+    raw_dir = cwd_resolved.parent / TROUBLESHOOTING_DIR_NAME
+
+    if raw_dir.is_symlink() and not raw_dir.resolve().is_relative_to(parent_resolved):
+        raise ValueError("Security Violation: Troubleshooting symlink points outside allowed parent directory.")
+
+    troubleshooting_dir = (parent_resolved / TROUBLESHOOTING_DIR_NAME).resolve()
+    if not troubleshooting_dir.is_relative_to(parent_resolved):
+        raise ValueError("Security Violation: Invalid Troubleshooting directory path.")
+
+    troubleshooting_dir.mkdir(parents=True, exist_ok=True)
+    return troubleshooting_dir
+
+
 class ReportGenerator:
-    """Generates clean HTML reports in system temporary storage with bottom-placed accordions."""
+    """Generates clean HTML reports in temporary storage with bottom-placed accordions."""
+
+    @staticmethod
+    def _build_table_rows(audit_results: List[Dict[str, Any]]) -> str:
+        """Builds HTML table rows for each evaluated procedure step."""
+        status_class_map = {
+            "COMPLETE": "badge-complete",
+            "INCOMPLETE": "badge-incomplete",
+            "SKIPPED": "badge-skipped",
+            "OUT OF ORDER": "badge-order",
+        }
+        table_rows: List[str] = []
+
+        for res in audit_results:
+            step_num = res.get("step_num", 0)
+            desc = html.escape(str(res.get("desc", "")))
+            rationale_formatted = format_rationale_html(str(res.get("rationale", "")))
+            status = html.escape(str(res.get("status", "SKIPPED")))
+            timestamp = html.escape(str(res.get("timestamp", "N/A")))
+            feedback_html = html.escape(str(res.get("feedback", ""))).replace("\n", "<br>")
+            status_class = status_class_map.get(status, "badge-skipped")
+
+            table_rows.append(f"""
+            <tr>
+                <td class="step-cell"><strong>Step {step_num}</strong></td>
+                <td class="desc-cell">{desc}</td>
+                <td class="rationale-cell">{rationale_formatted}</td>
+                <td class="meta-cell">
+                    <span class="badge {status_class}">{status}</span>
+                    <div class="timestamp-text">{timestamp}</div>
+                </td>
+                <td class="feedback-cell">{feedback_html}</td>
+            </tr>
+            """)
+
+        return "".join(table_rows)
 
     @staticmethod
     def generate_annotated_html_report(
@@ -535,40 +593,7 @@ class ReportGenerator:
         inc_pct = (incomplete_cnt / total_steps * 100) if total_steps else 0
         skip_pct = (skipped_cnt / total_steps * 100) if total_steps else 0
 
-        table_rows = []
-        for res in audit_results:
-            step_num = res.get("step_num", 0)
-            desc = html.escape(str(res.get("desc", "")))
-            raw_rationale = str(res.get("rationale", ""))
-            rationale_formatted = format_rationale_html(raw_rationale)
-
-            status = html.escape(str(res.get("status", "SKIPPED")))
-            timestamp = html.escape(str(res.get("timestamp", "N/A")))
-
-            raw_feedback = str(res.get("feedback", ""))
-            feedback_html = html.escape(raw_feedback).replace("\n", "<br>")
-
-            status_class_map = {
-                "COMPLETE": "badge-complete",
-                "INCOMPLETE": "badge-incomplete",
-                "SKIPPED": "badge-skipped",
-                "OUT OF ORDER": "badge-order",
-            }
-            status_class = status_class_map.get(status, "badge-skipped")
-
-            row_html = f"""
-            <tr>
-                <td class="step-cell"><strong>Step {step_num}</strong></td>
-                <td class="desc-cell">{desc}</td>
-                <td class="rationale-cell">{rationale_formatted}</td>
-                <td class="meta-cell">
-                    <span class="badge {status_class}">{status}</span>
-                    <div class="timestamp-text">{timestamp}</div>
-                </td>
-                <td class="feedback-cell">{feedback_html}</td>
-            </tr>
-            """
-            table_rows.append(row_html)
+        rows_html = ReportGenerator._build_table_rows(audit_results)
 
         html_content = f"""<!DOCTYPE html>
 <html lang="en">
@@ -760,7 +785,7 @@ class ReportGenerator:
                 </tr>
             </thead>
             <tbody>
-                {''.join(table_rows)}
+                {rows_html}
             </tbody>
         </table>
 
@@ -783,11 +808,17 @@ class ReportGenerator:
 </html>
 """
 
-        temp_dir = Path(tempfile.gettempdir())
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        target_file = temp_dir / f"assessment_report_{timestamp_str}.html"
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f"assessment_report_{timestamp_str}_",
+            suffix=".html",
+            delete=False,
+        ) as report_file:
+            report_file.write(html_content)
+            target_file = Path(report_file.name)
 
-        target_file.write_text(html_content, encoding="utf-8")
         print(f"✅ Assessment report generated and saved to: {target_file}")
 
         if auto_open:
@@ -804,19 +835,16 @@ class ReportGenerator:
         """Generates a validated troubleshooting ZIP archive in ../Troubleshooting including raw_transcript.txt."""
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         zip_filename = f"skills_assessment_logs_{timestamp_str}.zip"
-        troubleshooting_dir = (Path.cwd().resolve().parent / "Troubleshooting").resolve()
 
         try:
-            troubleshooting_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as err:
+            troubleshooting_dir = _resolve_safe_troubleshooting_dir()
+        except (OSError, ValueError) as err:
             raise RuntimeError(
-                f"Troubleshooting Folder Error! Could not create directory at "
-                f"'{troubleshooting_dir}': {err}"
+                f"Troubleshooting Folder Error! Could not prepare directory: {err}"
             ) from err
 
         zip_path = (troubleshooting_dir / zip_filename).resolve()
-        # Ensure the output archive path never escapes the Troubleshooting directory.
-        if zip_path.parent != troubleshooting_dir:
+        if not zip_path.is_relative_to(troubleshooting_dir):
             raise ValueError("Invalid troubleshooting archive path.")
 
         print(f"📦 Building log archive at: {zip_path}...")
@@ -861,38 +889,29 @@ class SkillsAssessmentEngine:
         self.config_data = config_data
         self.metadata, self.procedure_steps = extract_normalized_steps(config_data)
 
-    def run(self) -> None:
-        print("==================================================")
-        print(" CLINICAL SKILLS ASSESSMENT ENGINE ACTIVE")
-        print(f" Procedure: {self.metadata.get('title')}")
-        print(f" Steps Loaded: {len(self.procedure_steps)}")
-        print(" 1. Speak continuously; state 'NEXT' when advancing steps.")
-        print(" 2. Say 'STOP PROGRAM' when finished.")
-        print(" 3. Press Ctrl+C to abort early and compile report.")
-        print("==================================================\n")
+    @staticmethod
+    def _prompt_zip_export() -> bool:
+        """Prompts whether to save a troubleshooting ZIP archive, defaulting safely on EOF/interrupt."""
+        try:
+            zip_choice = input(
+                "📦 Save session ZIP log archive upon completion? (y/n) [default: y]: "
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nℹ️ Non-interactive or interrupted prompt; defaulting ZIP archive export to ENABLED.\n")
+            return True
 
-        zip_choice = input(
-            "📦 Save session ZIP log archive upon completion? (y/n) [default: y]: "
-        ).strip().lower()
         enable_zip_export = zip_choice not in ("n", "no")
         print(f"ℹ️ ZIP archive export on exit: {'ENABLED' if enable_zip_export else 'DISABLED'}\n")
+        return enable_zip_export
 
-        step_evaluator = ProcedureStepEvaluator(self.procedure_steps)
-        audio_transcriber = VADAudioTranscriber(
-            sample_rate=16000,
-            silence_duration_ms=800,
-            initial_prompt=NURSING_INITIAL_PROMPT,
-            max_buffer_seconds=12.0,
-        )
-
-        if self.procedure_steps:
-            first_step = self.procedure_steps[0].get("desc", "Step 1")
-            print(f"➜ [ACTIVE FOCUS] Step 1: {first_step}\n")
-
+    def _collect_speech_transcript(
+        self,
+        audio_transcriber: VADAudioTranscriber,
+    ) -> List[UtteranceEntry]:
+        """Captures live utterances until 'STOP PROGRAM' is spoken or Ctrl+C is pressed."""
         transcript_buffer: List[UtteranceEntry] = []
-
         audio_transcriber.start_stream()
-        is_listening_displayed: bool = False
+        is_listening_displayed = False
 
         try:
             while True:
@@ -914,18 +933,13 @@ class SkillsAssessmentEngine:
                 sys.stdout.flush()
                 is_listening_displayed = False
 
-                if re.search(r"\bstop\s+program\b", cleaned_spoken, re.IGNORECASE):
+                if STOP_COMMAND_PATTERN.search(cleaned_spoken):
                     print(
                         f"\n[{current_time}] 🛑 [STOP COMMAND DETECTED] 'STOP PROGRAM' heard. Listening stopped.\n"
                     )
-
-                    procedure_speech_before_stop = re.sub(
-                        r"\bstop\s+program\b",
-                        "",
-                        cleaned_spoken,
-                        flags=re.IGNORECASE,
+                    procedure_speech_before_stop = STOP_COMMAND_PATTERN.sub(
+                        "", cleaned_spoken
                     ).strip()
-
                     if procedure_speech_before_stop:
                         transcript_buffer.append(
                             UtteranceEntry(
@@ -933,7 +947,6 @@ class SkillsAssessmentEngine:
                                 text=procedure_speech_before_stop,
                             )
                         )
-
                     break
 
                 transcript_buffer.append(
@@ -948,64 +961,106 @@ class SkillsAssessmentEngine:
         finally:
             final_trailing_text = audio_transcriber.flush_final_speech()
             if final_trailing_text:
-                final_cleaned = re.sub(
-                    r"\bstop\s+program\b",
-                    "",
-                    final_trailing_text,
-                    flags=re.IGNORECASE,
-                ).strip()
+                final_cleaned = STOP_COMMAND_PATTERN.sub("", final_trailing_text).strip()
                 if final_cleaned:
                     current_time = datetime.now().strftime("%H:%M:%S")
                     transcript_buffer.append(
                         UtteranceEntry(timestamp=current_time, text=final_cleaned)
                     )
-
             audio_transcriber.stop_stream()
 
-            print("\n==================================================")
-            print("⏳ PROCESSING AND EVALUATING ACCUMULATED SPEECH...")
-            print("==================================================\n")
+        return transcript_buffer
 
-            step_evaluator.process_pass_two(transcript_buffer)
+    def _finalize_evaluation_outputs(
+        self,
+        step_evaluator: ProcedureStepEvaluator,
+        transcript_buffer: List[UtteranceEntry],
+        enable_zip_export: bool,
+    ) -> None:
+        """Evaluates accumulated speech, generates the HTML report, and optionally saves ZIP logs."""
+        print("\n==================================================")
+        print("⏳ PROCESSING AND EVALUATING ACCUMULATED SPEECH...")
+        print("==================================================\n")
 
-            report_path = ReportGenerator.generate_annotated_html_report(
-                metadata=self.metadata,
-                audit_results=step_evaluator.audit_results,
-            )
+        step_evaluator.process_pass_two(transcript_buffer)
 
-            if enable_zip_export:
-                try:
-                    ReportGenerator.create_zip_log(
-                        html_report_path=report_path,
-                        transcript_buffer=transcript_buffer,
-                        audit_results=step_evaluator.audit_results,
-                    )
-                except Exception as zip_err:
-                    print(f"⚠️ Could not save Troubleshooting ZIP archive: {zip_err}")
+        report_path = ReportGenerator.generate_annotated_html_report(
+            metadata=self.metadata,
+            audit_results=step_evaluator.audit_results,
+        )
+
+        if enable_zip_export:
+            try:
+                ReportGenerator.create_zip_log(
+                    html_report_path=report_path,
+                    transcript_buffer=transcript_buffer,
+                    audit_results=step_evaluator.audit_results,
+                )
+            except Exception as zip_err:
+                print(f"⚠️ Could not save Troubleshooting ZIP archive: {zip_err}")
+
+    def run(self) -> None:
+        print("==================================================")
+        print(" CLINICAL SKILLS ASSESSMENT ENGINE ACTIVE")
+        print(f" Procedure: {self.metadata.get('title')}")
+        print(f" Steps Loaded: {len(self.procedure_steps)}")
+        print(" 1. Speak continuously; state 'NEXT' when advancing steps.")
+        print(" 2. Say 'STOP PROGRAM' when finished.")
+        print(" 3. Press Ctrl+C to abort early and compile report.")
+        print("==================================================\n")
+
+        enable_zip_export = self._prompt_zip_export()
+
+        step_evaluator = ProcedureStepEvaluator(self.procedure_steps)
+        audio_transcriber = VADAudioTranscriber(
+            sample_rate=16000,
+            silence_duration_ms=800,
+            initial_prompt=NURSING_INITIAL_PROMPT,
+            max_buffer_seconds=12.0,
+        )
+
+        if self.procedure_steps:
+            first_step = self.procedure_steps[0].get("desc", "Step 1")
+            print(f"➜ [ACTIVE FOCUS] Step 1: {first_step}\n")
+
+        transcript_buffer = self._collect_speech_transcript(audio_transcriber)
+        self._finalize_evaluation_outputs(
+            step_evaluator=step_evaluator,
+            transcript_buffer=transcript_buffer,
+            enable_zip_export=enable_zip_export,
+        )
 
 
 def resolve_config_path(target_config: str) -> Optional[Path]:
-    """Finds a JSON configuration file in CWD, script directory, or subdirectories."""
+    """Resolves a JSON rubric path safely from an explicit path or within local configs/."""
     cleaned_arg = target_config.strip().strip('"').strip("'")
+    if not cleaned_arg:
+        return None
+
     raw_path = Path(cleaned_arg)
     cwd_dir = Path.cwd().resolve()
-    script_dir = Path(__file__).parent.resolve()
+    script_dir = Path(__file__).resolve().parent
 
-    candidates = [
-        raw_path,
-        cwd_dir / cleaned_arg.lstrip("/\\"),
-        script_dir / cleaned_arg.lstrip("/\\"),
-    ]
+    if raw_path.is_file():
+        return raw_path.resolve()
 
-    for cand in candidates:
-        if cand.exists() and cand.is_file():
-            return cand.resolve()
-
-    matches = list(cwd_dir.rglob(raw_path.name)) or list(script_dir.rglob(raw_path.name))
-    if matches:
-        return matches[0].resolve()
+    safe_name = Path(cleaned_arg).name
+    for base_dir in (cwd_dir, script_dir):
+        configs_dir = (base_dir / CONFIGS_DIR_NAME).resolve()
+        if configs_dir.is_dir():
+            candidate = (configs_dir / safe_name).resolve()
+            if candidate.parent == configs_dir and candidate.is_file():
+                return candidate
 
     return None
+
+
+def _list_available_config_names() -> List[str]:
+    """Returns up to 10 available JSON filenames in local configs/ without full recursion."""
+    configs_dir = (Path.cwd().resolve() / CONFIGS_DIR_NAME).resolve()
+    if not configs_dir.is_dir():
+        return []
+    return [p.name for p in sorted(configs_dir.glob("*.json")) if p.is_file()][:10]
 
 
 if __name__ == "__main__":
@@ -1040,16 +1095,14 @@ if __name__ == "__main__":
         try:
             with config_path.open("r", encoding="utf-8") as handle:
                 active_config = json.load(handle)
-        except json.JSONDecodeError as err:
-            print(f"❌ Invalid JSON syntax in '{config_path.name}': {err}")
+        except (OSError, json.JSONDecodeError) as err:
+            print(f"❌ Unable to load rubric '{config_path.name}': {err}")
             sys.exit(1)
     else:
-        cwd_dir = Path.cwd().resolve()
-        available_json = [p.name for p in cwd_dir.rglob("*.json")][:10]
+        available_json = _list_available_config_names()
         print(
             f"❌ Config file error: Could not locate '{target_config}'.\n"
-            f"   Searched in: {cwd_dir}\n"
-            f"   JSON files found nearby: {available_json if available_json else 'None'}"
+            f"   JSON files found in '{CONFIGS_DIR_NAME}/': {available_json if available_json else 'None'}"
         )
         sys.exit(1)
 
