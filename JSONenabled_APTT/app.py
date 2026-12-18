@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 
 from skills_engine import (
+    NURSING_INITIAL_PROMPT,
     ProcedureStepEvaluator,
     ReportGenerator,
     SkillsAssessmentEngine,
@@ -623,8 +624,7 @@ async def view_report(token: str = Query(default="")):
 #
 #        @param websocket (WebSocket): Two-way persistent client connection
 #        @return None
-#        @note: Opens when the user clicks "Start Assessment". Includes four
-#        key security and reliability safeguards:
+#        @note: Opens when the user clicks "Start Assessment". Includes:
 #        1) Origin Validation (Anti-CSRF / Anti-CSWSH): Checks the browser's
 #           "Origin" header against ALLOWED_ORIGINS ("http://127.0.0.1:8000"
 #           and "http://localhost:8000") BEFORE calling websocket.accept().
@@ -636,10 +636,11 @@ async def view_report(token: str = Query(default="")):
 #        3) Sanitized Error Reporting: Catches FileNotFoundError and ValueError
 #           from load_configured_rubric() and sends safe user-facing messages
 #           without exposing raw internal file paths or JSONDecodeError traces.
-#        4) Direct Browser Opening (auto_open=True) & Tokenized URL: Opens the
-#           local file:// report directly in the user's browser before the
-#           server shuts down (avoiding ERR_CONNECTION_REFUSED when Uvicorn
-#           exits) and attaches a fresh secrets.token_urlsafe(16) token.
+#        4) Direct Browser Opening (auto_open=True), Troubleshooting ZIP Log
+#           Export (including raw_transcript.txt in ../Troubleshooting), &
+#           Tokenized URL: Opens the local file:// report directly in the
+#           user's browser, writes the troubleshooting ZIP archive outside the
+#           current working directory, and attaches a fresh token.
 # - ************************************************* */
 @app.websocket("/ws-assessment")
 async def websocket_assessment(websocket: WebSocket) -> None:
@@ -692,19 +693,15 @@ async def websocket_assessment(websocket: WebSocket) -> None:
             await websocket.close(code=1008)
             return
 
-        # Instantiates SkillsAssessmentEngine and VADAudioTranscriber
+        # Instantiates SkillsAssessmentEngine and VADAudioTranscriber with matching VAD settings
         engine = SkillsAssessmentEngine(config_data=active_config)
 
         transcriber = VADAudioTranscriber(
             sample_rate=16000,
-            silence_duration_ms=500,
-            initial_prompt=(
-                "Verifying healthcare provider orders and hospital policy. "
-                "Gathering equipment, checking expiration dates. "
-                "Performing hand hygiene, putting on PPE. Next."
-            ),
-            model_size="tiny",
-            max_buffer_seconds=6.0,
+            silence_duration_ms=800,
+            initial_prompt=NURSING_INITIAL_PROMPT,
+            model_size="base",
+            max_buffer_seconds=12.0,
         )
 
         transcript_buffer: list[UtteranceEntry] = []
@@ -713,7 +710,7 @@ async def websocket_assessment(websocket: WebSocket) -> None:
 
         try:
             while True:
-                spoken_text = await asyncio.to_thread(transcriber.get_speech_utterance, 0.3)
+                spoken_text = await asyncio.to_thread(transcriber.get_speech_utterance, 0.5)
                 current_time = datetime.now().strftime("%H:%M:%S")
 
                 if spoken_text:
@@ -754,6 +751,16 @@ async def websocket_assessment(websocket: WebSocket) -> None:
             )
             latest_report_token = secrets.token_urlsafe(16)
 
+            # Save raw_transcript.txt, evaluation_audit.json, and HTML report into ../Troubleshooting
+            try:
+                ReportGenerator.create_zip_log(
+                    html_report_path=latest_report_path,
+                    transcript_buffer=transcript_buffer,
+                    audit_results=evaluator.audit_results,
+                )
+            except Exception as zip_err:
+                print(f"⚠️ Could not save Troubleshooting ZIP archive: {zip_err}")
+
             await safe_ws_send(websocket, {
                 "type": "complete",
                 "report_url": f"/report-view?token={latest_report_token}" if not should_shutdown_server else "",
@@ -773,3 +780,5 @@ async def websocket_assessment(websocket: WebSocket) -> None:
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
+
+

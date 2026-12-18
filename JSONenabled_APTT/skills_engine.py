@@ -55,8 +55,8 @@ import sounddevice as sd
 #        @var CONFIGS_DIR_NAME (str): Subfolder name ("configs") holding JSON
 #             skill rubric files in the working or script directory.
 #        @var TROUBLESHOOTING_DIR_NAME (str): Sibling folder name
-#             ("Troubleshooting") created next to the working directory's
-#             parent for optional diagnostic ZIP archives.
+#             ("Troubleshooting") outside the current working directory
+#             (at `../Troubleshooting`) where log archives are stored.
 #        @var STOP_COMMAND_PATTERN (re.Pattern): Case-insensitive word-boundary
 #             pattern matching "stop program" so spoken exit commands end
 #             recording cleanly without polluting step transcripts.
@@ -83,7 +83,7 @@ NURSING_INITIAL_PROMPT = (
     "Gathering equipment, checking expiration dates. Performing hand hygiene, "
     "putting on PPE, foam in. Considering environment safety. Providing privacy. "
     "Explaining procedure, identifying patient using two identifiers. Assessing allergies. "
-    "Checking pain, potty, possessions, position. Raising two side rails. Call bell within reach."
+    "Checking pain, potty, possessions, position. Raising two side rails. Call bell within reach. Next."
 )
 
 
@@ -134,9 +134,6 @@ def format_skill_display_name(config_path: Path) -> str:
 #        (for example, transcribing "side rails" as "side rolls" or "pain"
 #        as "paying"). Normalizing both spoken text and rubric keywords
 #        makes phrase matching resilient to minor transcription quirks.
-#        Variables:
-#        - cleaned: Working text string transformed step by step.
-#        - phonetic_map: Dictionary mapping common STT errors to target terms.
 # - ************************************************* */
 def clean_text_for_matching(text: str) -> str:
     """Strips punctuation, hyphens, and normalizes STT phonetic variations for keyword matching."""
@@ -178,9 +175,8 @@ def normalize_transcript(text: str) -> str:
 #                where `device_index` is an integer input device ID or `None`
 #                to let sounddevice use the system default microphone.
 #        @note: Queries sounddevice for the default input microphone so the
-#        user sees which hardware mic is active. If no explicit device index
-#        is configured or querying fails, it falls back safely to `None` and
-#        "Default System Microphone" rather than crashing startup.
+#        user sees which hardware mic is active. Falls back safely to `None`
+#        and "Default System Microphone" if querying fails.
 # - ************************************************* */
 def get_prioritized_input_device() -> Tuple[Optional[int], str]:
     """Detects and returns the system's default audio input device."""
@@ -223,13 +219,9 @@ def _flatten_steps_from_list(items: Any, target_steps: List[Dict[str, Any]]) -> 
 #
 #        @param config_data (Any): Parsed JSON rubric payload (dict or list).
 #        @return Tuple[Dict[str, str], List[Dict[str, Any]]]: `(metadata,
-#                extracted_steps)` where `metadata` holds `title`, `summary`,
-#                `citations`, and `version`, and `extracted_steps` is the flat
-#                ordered list of step dictionaries.
-#        @note: Normalizes multiple possible rubric JSON layouts (top-level
-#        `steps`, grouped `sections` containing `steps`, or nested lists)
-#        into a single metadata dictionary and step list so downstream
-#        evaluators and report generators work with one consistent shape.
+#                extracted_steps)` normalized into a consistent shape.
+#        @note: Normalizes top-level `steps`, grouped `sections`, or nested
+#        list rubric structures into a metadata dictionary and ordered step list.
 # - ************************************************* */
 def extract_normalized_steps(config_data: Any) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
     """Extracts metadata dictionary and unified procedure steps list regardless of input schema layout."""
@@ -268,11 +260,9 @@ def extract_normalized_steps(config_data: Any) -> Tuple[Dict[str, str], List[Dic
 #        @param procedure_steps (List[Dict[str, Any]]): Normalized list of
 #               procedure step dictionaries to validate.
 #        @return None
-#        @raises ValueError: If any step is missing keyword groups or has an
-#                empty keyword group/list (such as `L1: []` or `[]`).
+#        @raises ValueError: If any step has missing or empty keyword groups.
 #        @note: Ensures every rubric step defines non-empty evaluation criteria
-#        before assessment starts. Catching blank keyword lists early prevents
-#        silent false-pass grading on unfinished draft rubrics.
+#        before assessment starts.
 # - ************************************************* */
 def validate_no_empty_keywords(procedure_steps: List[Dict[str, Any]]) -> None:
     """Raises a ValueError if any step contains an empty keyword group (e.g., L1: [])."""
@@ -309,10 +299,9 @@ def validate_no_empty_keywords(procedure_steps: List[Dict[str, Any]]) -> None:
 #        @param raw_rationale (str): Raw clinical rationale text from a step.
 #        @return str: Safe HTML snippet with numbered rationale blocks, bold
 #                lead-ins, and highlighted clinical citation badges.
-#        @note: Security & Formatting Note: Escapes raw text with `html.escape()`
-#        *before* inserting formatting tags (`<span>` and `<strong>`). Escaping
-#        first prevents HTML/script injection if a rubric file contains `<` or
-#        `>` characters, while still formatting citations and step rationales cleanly.
+#        @note: Security Safeguard: Escapes raw text with `html.escape()`
+#        *before* inserting HTML formatting tags so untrusted rubric text
+#        cannot inject HTML or scripts into generated reports.
 # - ************************************************* */
 def format_rationale_html(raw_rationale: str) -> str:
     """Formats clinical rationale with line spacing and highlighted citation references."""
@@ -346,18 +335,17 @@ def format_rationale_html(raw_rationale: str) -> str:
 #
 #        @param sample_rate (int): Audio sampling rate in Hz (default 16000).
 #        @param silence_duration_ms (int): Milliseconds of silence after speech
-#               before finalizing an utterance (default 800 ms).
+#               before finalizing an utterance (default 700 ms).
 #        @param initial_prompt (Optional[str]): Prompt text biasing Whisper
 #               toward expected clinical terms.
-#        @param model_size (str): Local Whisper model size (e.g., "tiny",
-#               "base", "small").
+#        @param model_size (str): Local Whisper model size (default "base").
 #        @param max_buffer_seconds (float): Maximum seconds of speech buffered
-#               before forcing transcription so long monologues flush cleanly.
-#        @note: Captures microphone audio locally on the machine using
-#        sounddevice, detects speech vs. silence using Silero VAD (with an
-#        RMS energy fallback if Silero VAD is unavailable or errors), and
-#        transcribes completed speech segments offline via OpenAI Whisper.
-#        All audio processing stays local—nothing is uploaded to external APIs.
+#               before forcing transcription (default 12.0 s).
+#        @param debug (bool): Prints raw/cleaned Whisper transcripts for
+#               diagnosing missed "Next" cues or short utterances.
+#        @note: Captures microphone audio locally via sounddevice, detects
+#        speech using Silero VAD (with RMS energy fallback), and transcribes
+#        utterances locally using Whisper.
 # - ************************************************* */
 class VADAudioTranscriber:
     """Captures continuous microphone audio, performs Voice Activity Detection (VAD),
@@ -367,10 +355,11 @@ class VADAudioTranscriber:
     def __init__(
         self,
         sample_rate: int = 16000,
-        silence_duration_ms: int = 800,
-        initial_prompt: Optional[str] = None,
+        silence_duration_ms: int = 700,
+        initial_prompt: Optional[str] = NURSING_INITIAL_PROMPT,
         model_size: str = "base",
         max_buffer_seconds: float = 12.0,
+        debug: bool = True,
     ) -> None:
         import torch
         import whisper
@@ -379,12 +368,13 @@ class VADAudioTranscriber:
         self.sample_rate = sample_rate
         self.silence_duration_ms = silence_duration_ms
         self.initial_prompt = initial_prompt
+        self.debug = debug
         self.is_streaming = False
 
         self.audio_queue: queue.Queue[np.ndarray] = queue.Queue()
         self.speech_buffer: List[np.ndarray] = []
         self.silent_chunks_count: int = 0
-        self.min_speech_samples: int = int(self.sample_rate * 0.4)
+        self.min_speech_samples: int = int(self.sample_rate * 0.25)
         self.max_speech_samples: int = int(self.sample_rate * max_buffer_seconds)
 
         self.device_index, self.device_name = get_prioritized_input_device()
@@ -411,12 +401,10 @@ class VADAudioTranscriber:
     #        @param indata (np.ndarray): Incoming microphone sample buffer.
     #        @param frames (int): Number of audio frames in this callback.
     #        @param time_info (Any): PortAudio timing metadata.
-    #        @param status (sd.CallbackFlags): Stream status flags (e.g.,
-    #               input overflow warnings).
+    #        @param status (sd.CallbackFlags): Stream status flags.
     #        @return None
-    #        @note: Runs on sounddevice's audio thread. Copies incoming audio
-    #        chunks into `self.audio_queue` only while `self.is_streaming` is
-    #        True, keeping callback work fast and allocation-safe.
+    #        @note: Copies incoming audio chunks into `self.audio_queue` while
+    #        `self.is_streaming` is active.
     # - ************************************************* */
     def _audio_callback(
         self,
@@ -434,9 +422,7 @@ class VADAudioTranscriber:
     #        START AUDIO STREAM
     #
     #        @return None
-    #        @note: Clears stale buffers, opens a mono 32-bit float input stream
-    #        at 100 ms blocks (0.1 * sample_rate), and starts microphone capture.
-    #        If opening the device fails, sets `self.is_streaming = False`.
+    #        @note: Clears buffers and starts a 16 kHz mono float32 input stream.
     # - ************************************************* */
     def start_stream(self) -> None:
         self.is_streaming = True
@@ -462,34 +448,28 @@ class VADAudioTranscriber:
     #        SPEECH ACTIVITY CHECK
     #
     #        @param audio_chunk (np.ndarray): 1D float32 audio sample chunk.
-    #        @return bool: True if speech is detected; False for silence/noise.
-    #        @note: Uses Silero VAD probability (> 0.5) when available, and
-    #        falls back to root-mean-square (RMS) volume energy (> 0.015) so
-    #        voice detection still works in fallback mode.
+    #        @return bool: True if speech is detected; False otherwise.
+    #        @note: Uses Silero VAD when available, falling back to RMS volume.
     # - ************************************************* */
     def _is_speech(self, audio_chunk: np.ndarray) -> bool:
         if self.vad_model is not None:
             try:
                 tensor_chunk = self._torch.from_numpy(audio_chunk)
                 speech_prob = self.vad_model(tensor_chunk, self.sample_rate).item()
-                return speech_prob > 0.5
+                return speech_prob > 0.45
             except Exception:
                 pass
 
         rms_energy = float(np.sqrt(np.mean(audio_chunk**2)))
-        return rms_energy > 0.015
+        return rms_energy > 0.012
 
     # /* *************************************************
     #        GET SPEECH UTTERANCE
     #
-    #        @param timeout (float): Seconds to wait for the next audio chunk
-    #               from `self.audio_queue` before returning "".
-    #        @return str: Transcribed text once silence threshold or max buffer
-    #                duration is reached; otherwise "".
-    #        @note: Accumulates speech chunks in `self.speech_buffer`, counts
-    #        100 ms silent chunks after speech begins until `silence_duration_ms`
-    #        is reached, and flushes to Whisper either on pause or at
-    #        `max_speech_samples` so utterances stay responsive.
+    #        @param timeout (float): Seconds to wait for next audio chunk.
+    #        @return str: Transcribed text after silence or max buffer length.
+    #        @note: Buffers speech chunks until `silence_duration_ms` of silence
+    #        passes or `max_speech_samples` is reached, then transcribes.
     # - ************************************************* */
     def get_speech_utterance(self, timeout: float = 0.5) -> str:
         if not self.is_streaming:
@@ -506,7 +486,7 @@ class VADAudioTranscriber:
                 self.silent_chunks_count += 1
                 self.speech_buffer.append(flat_chunk)
 
-                max_silent_chunks = int(self.silence_duration_ms / 100)
+                max_silent_chunks = max(1, int(self.silence_duration_ms / 100))
                 if self.silent_chunks_count >= max_silent_chunks:
                     return self._transcribe_buffered_speech()
 
@@ -522,22 +502,25 @@ class VADAudioTranscriber:
     # /* *************************************************
     #        TRANSCRIBE BUFFERED SPEECH (INTERNAL HELPER)
     #
-    #        @return str: Cleaned Whisper transcript string, or "" if the
-    #                buffered audio was shorter than `min_speech_samples`.
-    #        @note: Concatenates buffered audio chunks, resets buffer state,
-    #        ignores micro-clicks shorter than 0.4s (`min_speech_samples`), runs
-    #        Whisper with deterministic settings (`temperature=0.0`), and strips
-    #        repeated ellipsis artifacts (`..+`).
+    #        @return str: Cleaned Whisper transcript or "".
+    #        @note: Concatenates speech chunks, skips audio shorter than
+    #        `min_speech_samples`, runs Whisper, and strips repeated dots.
     # - ************************************************* */
     def _transcribe_buffered_speech(self) -> str:
         if not self.speech_buffer:
             return ""
 
         complete_audio = np.concatenate(self.speech_buffer)
+        duration_sec = len(complete_audio) / float(self.sample_rate)
         self.speech_buffer.clear()
         self.silent_chunks_count = 0
 
         if len(complete_audio) < self.min_speech_samples:
+            if self.debug:
+                print(
+                    f"   [DEBUG VAD] Dropped short buffer ({duration_sec:.2f}s < "
+                    f"{self.min_speech_samples / self.sample_rate:.2f}s)"
+                )
             return ""
 
         result = self.whisper_model.transcribe(
@@ -554,15 +537,19 @@ class VADAudioTranscriber:
 
         raw_text = result.get("text", "").strip()
         cleaned_text = re.sub(r"\.{2,}", "", raw_text).strip()
+        if self.debug:
+            has_next = bool(re.search(r"\bnext\b", cleaned_text, re.IGNORECASE))
+            print(
+                f"   [DEBUG WHISPER] dur={duration_sec:.2f}s | next={has_next} | "
+                f"raw={raw_text!r} -> cleaned={cleaned_text!r}"
+            )
         return cleaned_text
 
     # /* *************************************************
     #        FLUSH FINAL SPEECH
     #
-    #        @return str: Transcribed text from any remaining buffered audio
-    #                when a session ends.
-    #        @note: Ensures speech spoken right before saying "STOP PROGRAM" or
-    #        disconnecting is not lost when the loop exits.
+    #        @return str: Remaining transcribed speech at session end.
+    #        @note: Flushes buffered speech right before closing the stream.
     # - ************************************************* */
     def flush_final_speech(self) -> str:
         return self._transcribe_buffered_speech()
@@ -571,8 +558,7 @@ class VADAudioTranscriber:
     #        CLEAR BUFFERS
     #
     #        @return None
-    #        @note: Drains queued audio chunks and resets speech/silence
-    #        counters before starting a fresh microphone stream.
+    #        @note: Empties queued audio and resets buffer counters.
     # - ************************************************* */
     def clear_buffers(self) -> None:
         while not self.audio_queue.empty():
@@ -587,8 +573,7 @@ class VADAudioTranscriber:
     #        STOP AUDIO STREAM
     #
     #        @return None
-    #        @note: Marks streaming inactive and cleanly stops/closes the
-    #        sounddevice input stream so the microphone hardware is released.
+    #        @note: Stops and closes the sounddevice microphone stream.
     # - ************************************************* */
     def stop_stream(self) -> None:
         self.is_streaming = False
@@ -604,31 +589,26 @@ class VADAudioTranscriber:
 # /* *************************************************
 #        PROCEDURE STEP EVALUATOR
 #
-#        @param procedure_steps (List[Dict[str, Any]]): Ordered rubric steps
-#               to evaluate against the spoken transcript.
-#        @note: Splits the normalized transcript on the word "NEXT" so each
-#        spoken section maps to a corresponding procedure step. Classifies
-#        each step as COMPLETE, OUT OF ORDER, INCOMPLETE, or SKIPPED, and
-#        stores audit records in `self.audit_results`.
+#        @param procedure_steps (List[Dict[str, Any]]): Ordered rubric steps.
+#        @param debug (bool): Prints segment split count and segment previews.
+#        @note: Splits normalized speech on `\bnext\b` and evaluates each
+#        step against its corresponding segment.
 # - ************************************************* */
 class ProcedureStepEvaluator:
     """Evaluates procedure step execution using strict 'NEXT' segment boundaries."""
 
-    def __init__(self, procedure_steps: List[Dict[str, Any]]) -> None:
+    def __init__(self, procedure_steps: List[Dict[str, Any]], debug: bool = True) -> None:
         self.procedure_steps = procedure_steps
+        self.debug = debug
         self.audit_results: List[Dict[str, Any]] = []
 
     # /* *************************************************
     #        PROCESS PASS TWO (SEGMENT EVALUATION)
     #
-    #        @param transcript_buffer (List[UtteranceEntry]): Captured speech
-    #               entries from the assessment session.
+    #        @param transcript_buffer (List[UtteranceEntry]): Captured speech.
     #        @return None
-    #        @note: Joins utterances, splits on word boundary `\bnext\b`, and
-    #        evaluates each step against its matching segment. If a step is
-    #        incomplete in its expected slot but would be COMPLETE in another
-    #        segment, it is marked "OUT OF ORDER" so learners see sequencing
-    #        issues clearly.
+    #        @note: Splits utterances by "NEXT" and grades each step as
+    #        COMPLETE, OUT OF ORDER, INCOMPLETE, or SKIPPED.
     # - ************************************************* */
     def process_pass_two(self, transcript_buffer: List[UtteranceEntry]) -> None:
         """Splits transcript strictly by 'NEXT' keywords and evaluates each step against its segment."""
@@ -641,6 +621,14 @@ class ProcedureStepEvaluator:
 
         raw_segments = re.split(r"\bnext\b", normalized_text, flags=re.IGNORECASE)
         segments = [s.strip() for s in raw_segments if s.strip()]
+
+        if self.debug:
+            print(
+                f"   [DEBUG EVAL] Detected {len(segments)} segment(s) after splitting on 'next' "
+                f"(for {len(self.procedure_steps)} rubric steps)."
+            )
+            for s_idx, seg in enumerate(segments, 1):
+                print(f"   [DEBUG SEG {s_idx}] {seg[:120]}")
 
         self.audit_results.clear()
 
@@ -682,12 +670,9 @@ class ProcedureStepEvaluator:
     #
     #        @param step_config (Dict[str, Any]): Rubric definition for one step.
     #        @param segments (List[str]): All non-empty "NEXT"-delimited segments.
-    #        @param current_idx (int): Index of the current step/segment being
-    #               evaluated (excluded from the cross-check).
-    #        @return bool: True if the step's criteria are completely met in
-    #                another segment; False otherwise.
-    #        @note: Helps detect steps performed earlier or later than their
-    #        intended position in the procedure sequence.
+    #        @param current_idx (int): Current step index being evaluated.
+    #        @return bool: True if satisfied in another segment; False otherwise.
+    #        @note: Detects steps spoken in a different order than the rubric.
     # - ************************************************* */
     def _matched_in_other_segment(
         self,
@@ -706,13 +691,11 @@ class ProcedureStepEvaluator:
     # /* *************************************************
     #        FORMAT INCOMPLETE FEEDBACK (INTERNAL HELPER)
     #
-    #        @param satisfied (int): Number of criteria matched in the step.
-    #        @param total (int): Total number of required criteria in the step.
-    #        @param missed_items (List[str]): Human-readable descriptions of
-    #               unmatched phrases or examples.
-    #        @return str: Multi-line feedback summary string.
-    #        @note: Centralizes incomplete step feedback formatting so dict-based
-    #        and list-based keyword rubrics report progress consistently.
+    #        @param satisfied (int): Number of criteria matched.
+    #        @param total (int): Total number of required criteria.
+    #        @param missed_items (List[str]): Descriptions of missing items.
+    #        @return str: Formatted incomplete feedback lines.
+    #        @note: Keeps incomplete feedback formatting uniform across rubrics.
     # - ************************************************* */
     @staticmethod
     def _format_incomplete_feedback(satisfied: int, total: int, missed_items: List[str]) -> str:
@@ -725,16 +708,12 @@ class ProcedureStepEvaluator:
     # /* *************************************************
     #        EVALUATE KEYWORD COLLECTION (INTERNAL HELPER)
     #
-    #        @param clean_spoken (str): Cleaned, normalized spoken segment text.
-    #        @param groups (List[Tuple[str, List[str]]]): Pairs of `(label,
-    #               acceptable_phrases)` to check against `clean_spoken`.
-    #        @param single_item_mode (bool): If True, formats missing items as
-    #               `Missing phrase: '<label>'`; if False, shows a sample
-    #               phrase from the group without exposing internal level names.
+    #        @param clean_spoken (str): Cleaned spoken text for the segment.
+    #        @param groups (List[Tuple[str, List[str]]]): Keyword criteria.
+    #        @param single_item_mode (bool): Whether each item is a single phrase.
     #        @return Dict[str, str]: `{"status": ..., "feedback": ...}`.
-    #        @note: A criterion is satisfied if *any* phrase in its list matches
-    #        `clean_spoken`. Giving sample phrases without exposing internal level
-    #        labels keeps feedback helpful while anonymizing rubric level weights.
+    #        @note: Checks whether any phrase in each criterion matches the
+    #        segment and returns anonymized sample feedback when incomplete.
     # - ************************************************* */
     def _evaluate_keyword_collection(
         self,
@@ -774,11 +753,8 @@ class ProcedureStepEvaluator:
     #
     #        @param step_config (Dict[str, Any]): Single step configuration dict.
     #        @param text (str): Spoken transcript segment assigned to the step.
-    #        @return Dict[str, str]: Evaluation result with `"status"` and
-    #                `"feedback"` keys.
-    #        @note: Supports both dictionary-based keyword levels (e.g., `L1`,
-    #        `L2`) and flat list keyword definitions, delegating matching to
-    #        `_evaluate_keyword_collection()`.
+    #        @return Dict[str, str]: Evaluation outcome dict.
+    #        @note: Handles both dictionary keyword levels and list keywords.
     # - ************************************************* */
     def _evaluate_rubric_levels(self, step_config: Dict[str, Any], text: str) -> Dict[str, str]:
         """Evaluates step and produces anonymized feedback showing sample phrases without exposing levels."""
@@ -807,11 +783,9 @@ class ProcedureStepEvaluator:
     # /* *************************************************
     #        MARK ALL SKIPPED (INTERNAL HELPER)
     #
-    #        @param fallback_time (str): Timestamp string recorded for each
-    #               unreached step.
+    #        @param fallback_time (str): Timestamp recorded for each step.
     #        @return None
-    #        @note: Populates `self.audit_results` with "SKIPPED" entries for
-    #        every procedure step when no speech was captured at all.
+    #        @note: Marks every step SKIPPED when no speech was captured.
     # - ************************************************* */
     def _mark_all_skipped(self, fallback_time: str) -> None:
         self.audit_results.clear()
@@ -831,12 +805,9 @@ class ProcedureStepEvaluator:
 #        SANITIZE LOG LINE (INTERNAL HELPER)
 #
 #        @param text (str): Raw transcript or timestamp string.
-#        @return str: Text stripped of control characters (such as ANSI escape
-#                codes or ASCII control bytes) and leading/trailing spaces.
-#        @note: Security Safeguard: Malicious or noisy input containing
-#        terminal escape sequences or control characters can corrupt log
-#        files or terminal displays. Stripping control characters before
-#        writing `raw_transcript.txt` keeps diagnostic logs clean and safe.
+#        @return str: Sanitized plain text without control characters.
+#        @note: Security Safeguard: Removes ASCII control characters before
+#        writing `raw_transcript.txt` so log output stays clean and safe.
 # - ************************************************* */
 def _sanitize_log_line(text: str) -> str:
     """Removes control characters and normalizes whitespace for safe plain-text log output."""
@@ -846,19 +817,18 @@ def _sanitize_log_line(text: str) -> str:
 # /* *************************************************
 #        RESOLVE SAFE TROUBLESHOOTING DIRECTORY (INTERNAL HELPER)
 #
-#        @return Path: Verified path to `../Troubleshooting` relative to the
-#                resolved current working directory.
-#        @raises ValueError: If `Troubleshooting` is a symlink pointing outside
-#                the parent directory or resolves to an unexpected location.
-#        @raises OSError: If creating the directory fails due to permissions or
-#                filesystem errors.
-#        @note: Security Safeguard: Resolves `Path.cwd()` and its parent
-#        directory first, checks `raw_dir.is_symlink()` to prevent symlink
-#        escapes, and verifies `is_relative_to(parent_resolved)` before
-#        creating the `Troubleshooting` folder.
+#        @return Path: Verified path to `../Troubleshooting` (outside the
+#                current working directory, inside `Path.cwd().parent`).
+#        @raises ValueError: If `Troubleshooting` is a symlink escaping the
+#                parent directory or fails containment checks.
+#        @raises OSError: If creating `Troubleshooting` fails.
+#        @note: Checks whether `Troubleshooting` exists outside the current
+#        working directory (`Path.cwd().resolve().parent / "Troubleshooting"`),
+#        creates it if missing (`mkdir(parents=True, exist_ok=True)`), and
+#        verifies symlink/containment safety before returning the path.
 # - ************************************************* */
 def _resolve_safe_troubleshooting_dir() -> Path:
-    """Resolves and validates the Troubleshooting directory beside the working directory."""
+    """Checks for or creates Troubleshooting outside CWD (../Troubleshooting) safely."""
     cwd_resolved = Path.cwd().resolve()
     parent_resolved = cwd_resolved.parent.resolve()
     raw_dir = cwd_resolved.parent / TROUBLESHOOTING_DIR_NAME
@@ -870,17 +840,20 @@ def _resolve_safe_troubleshooting_dir() -> Path:
     if not troubleshooting_dir.is_relative_to(parent_resolved):
         raise ValueError("Security Violation: Invalid Troubleshooting directory path.")
 
-    troubleshooting_dir.mkdir(parents=True, exist_ok=True)
+    if not troubleshooting_dir.exists():
+        troubleshooting_dir.mkdir(parents=True, exist_ok=True)
+    elif not troubleshooting_dir.is_dir():
+        raise ValueError("Security Violation: Troubleshooting path exists but is not a directory.")
+
     return troubleshooting_dir
 
 
 # /* *************************************************
 #        REPORT GENERATOR
 #
-#        @note: Produces a standalone HTML evaluation report (with score
-#        metrics, color progress bar, step audit table, and bottom metadata
-#        accordions) and an optional ZIP archive containing the HTML report,
-#        `raw_transcript.txt`, and `evaluation_audit.json`.
+#        @note: Builds standalone HTML reports and ZIP troubleshooting logs
+#        containing `raw_transcript.txt`, `evaluation_audit.json`, and the
+#        HTML report when the program ends.
 # - ************************************************* */
 class ReportGenerator:
     """Generates clean HTML reports in temporary storage with bottom-placed accordions."""
@@ -888,11 +861,9 @@ class ReportGenerator:
     # /* *************************************************
     #        BUILD TABLE ROWS (INTERNAL HELPER)
     #
-    #        @param audit_results (List[Dict[str, Any]]): Evaluated step records.
-    #        @return str: Concatenated HTML `<tr>` rows for the report table.
-    #        @note: Escapes every dynamic field with `html.escape()` and maps
-    #        each status ("COMPLETE", "INCOMPLETE", "SKIPPED", "OUT OF ORDER")
-    #        to its corresponding CSS badge class.
+    #        @param audit_results (List[Dict[str, Any]]): Evaluated steps.
+    #        @return str: HTML `<tr>` rows for the step breakdown table.
+    #        @note: Escapes all step fields with `html.escape()`.
     # - ************************************************* */
     @staticmethod
     def _build_table_rows(audit_results: List[Dict[str, Any]]) -> str:
@@ -932,17 +903,11 @@ class ReportGenerator:
     # /* *************************************************
     #        GENERATE ANNOTATED HTML REPORT
     #
-    #        @param metadata (Dict[str, str]): Procedure title, summary,
-    #               citations, and version.
-    #        @param audit_results (List[Dict[str, Any]]): Per-step evaluation
-    #               outcomes from ProcedureStepEvaluator.
-    #        @param auto_open (bool): If True (default), opens the generated
-    #               local file:// report in the default browser.
-    #        @return Path: Filesystem path to the generated HTML report file.
-    #        @note: Security Safeguard: Uses `tempfile.NamedTemporaryFile` with
-    #        a unique prefix and `delete=False` so concurrent or repeated runs
-    #        never overwrite or collide on a predictable filename in temp storage.
-    #        All metadata and evaluation fields are HTML-escaped to prevent XSS.
+    #        @param metadata (Dict[str, str]): Rubric metadata dictionary.
+    #        @param audit_results (List[Dict[str, Any]]): Step audit rows.
+    #        @param auto_open (bool): Whether to open the HTML report in browser.
+    #        @return Path: Path to the generated temporary HTML file.
+    #        @note: Writes a unique temporary HTML file using NamedTemporaryFile.
     # - ************************************************* */
     @staticmethod
     def generate_annotated_html_report(
@@ -1207,27 +1172,15 @@ class ReportGenerator:
     # /* *************************************************
     #        CREATE ZIP LOG ARCHIVE
     #
-    #        @param html_report_path (Path): Path to the generated HTML report
-    #               file to include in the archive.
-    #        @param transcript_buffer (List[UtteranceEntry]): Captured spoken
-    #               utterances for `raw_transcript.txt`.
-    #        @param audit_results (List[Dict[str, Any]]): Step audit results
-    #               serialized into `evaluation_audit.json`.
-    #        @return Optional[Path]: Path to the verified `.zip` archive in
-    #                `../Troubleshooting`.
-    #        @raises RuntimeError: If the `Troubleshooting` folder cannot be
-    #                safely resolved or created.
-    #        @raises FileNotFoundError | ValueError | OSError | zipfile.BadZipFile:
-    #                If the HTML report is missing, path containment fails, or
-    #                writing/verifying the ZIP archive fails.
-    #        @note: Security Safeguards:
-    #        1) Directory Containment: Validates `Troubleshooting` via
-    #           `_resolve_safe_troubleshooting_dir()` and checks
-    #           `zip_path.is_relative_to(troubleshooting_dir)` so archives
-    #           never escape outside the target folder.
-    #        2) Log Sanitization: Runs `_sanitize_log_line()` on timestamps and
-    #           utterances before writing `raw_transcript.txt`.
-    #        3) Post-Write Verification: Confirms the ZIP exists and has size > 0.
+    #        @param html_report_path (Path): Generated HTML report path.
+    #        @param transcript_buffer (List[UtteranceEntry]): Captured utterances.
+    #        @param audit_results (List[Dict[str, Any]]): Step audit results.
+    #        @return Optional[Path]: Path to written `.zip` in `../Troubleshooting`.
+    #        @raises RuntimeError | FileNotFoundError | ValueError | OSError:
+    #                If directory resolution, report check, or ZIP write fails.
+    #        @note: Checks for or creates `../Troubleshooting` outside CWD,
+    #        writes `raw_transcript.txt` (sanitized), `evaluation_audit.json`,
+    #        and the HTML report into the ZIP archive when the session ends.
     # - ************************************************* */
     @staticmethod
     def create_zip_log(
@@ -1288,14 +1241,9 @@ class ReportGenerator:
 # /* *************************************************
 #        SKILLS ASSESSMENT ENGINE (ORCHESTRATOR)
 #
-#        @param config_data (Dict[str, Any]): Loaded skill rubric dictionary.
-#        @note: Coordinates interactive CLI session setup, live speech capture,
-#        "STOP PROGRAM" / Ctrl+C termination, step evaluation, HTML report
-#        generation, and optional ZIP log export.
-#        Attributes:
-#        - config_data: Original rubric dictionary passed in.
-#        - metadata: Normalized procedure metadata (`title`, `summary`, etc.).
-#        - procedure_steps: Normalized ordered list of rubric steps.
+#        @param config_data (Dict[str, Any]): Loaded rubric dictionary.
+#        @note: Runs interactive CLI assessment sessions, records spoken
+#        utterances, evaluates steps, and exports report + ZIP logs on exit.
 # - ************************************************* */
 class SkillsAssessmentEngine:
     """Main execution orchestrator for procedure assessment."""
@@ -1307,11 +1255,8 @@ class SkillsAssessmentEngine:
     # /* *************************************************
     #        PROMPT ZIP EXPORT (INTERNAL HELPER)
     #
-    #        @return bool: True if ZIP logging is enabled (default); False if
-    #                the user answers "n" or "no".
-    #        @note: Asks whether to save a diagnostic ZIP archive upon exit.
-    #        Catches `EOFError` and `KeyboardInterrupt` so non-interactive runs
-    #        or early interrupts default safely to True instead of crashing.
+    #        @return bool: True unless user answers "n" or "no".
+    #        @note: Safely handles EOFError / KeyboardInterrupt.
     # - ************************************************* */
     @staticmethod
     def _prompt_zip_export() -> bool:
@@ -1331,15 +1276,10 @@ class SkillsAssessmentEngine:
     # /* *************************************************
     #        COLLECT SPEECH TRANSCRIPT (INTERNAL HELPER)
     #
-    #        @param audio_transcriber (VADAudioTranscriber): Active or ready
-    #               microphone transcriber instance.
-    #        @return List[UtteranceEntry]: Timestamped utterances collected
-    #                during the session.
-    #        @note: Starts the microphone stream, polls for speech utterances,
-    #        stops when "STOP PROGRAM" is spoken (preserving any procedure
-    #        words spoken before "STOP PROGRAM" in that same utterance) or when
-    #        Ctrl+C is pressed, flushes trailing audio in `finally`, and
-    #        always closes the microphone stream.
+    #        @param audio_transcriber (VADAudioTranscriber): Audio transcriber.
+    #        @return List[UtteranceEntry]: Captured utterances.
+    #        @note: Captures speech until "STOP PROGRAM" or Ctrl+C, then
+    #        flushes final speech and closes the microphone stream.
     # - ************************************************* */
     def _collect_speech_transcript(
         self,
@@ -1411,16 +1351,12 @@ class SkillsAssessmentEngine:
     # /* *************************************************
     #        FINALIZE EVALUATION OUTPUTS (INTERNAL HELPER)
     #
-    #        @param step_evaluator (ProcedureStepEvaluator): Evaluator holding
-    #               normalized procedure steps.
-    #        @param transcript_buffer (List[UtteranceEntry]): Captured speech
-    #               utterances to grade.
-    #        @param enable_zip_export (bool): Whether to write a ZIP bundle
-    #               in `../Troubleshooting`.
+    #        @param step_evaluator (ProcedureStepEvaluator): Step evaluator.
+    #        @param transcript_buffer (List[UtteranceEntry]): Spoken entries.
+    #        @param enable_zip_export (bool): Whether to create ZIP logs.
     #        @return None
-    #        @note: Runs pass-two step grading, generates and opens the HTML
-    #        report, and optionally creates the troubleshooting ZIP archive
-    #        while catching/reporting ZIP errors so report viewing still succeeds.
+    #        @note: Evaluates steps, writes HTML report, and saves the ZIP
+    #        archive in `../Troubleshooting` when the session ends.
     # - ************************************************* */
     def _finalize_evaluation_outputs(
         self,
@@ -1454,9 +1390,7 @@ class SkillsAssessmentEngine:
     #        RUN ASSESSMENT SESSION
     #
     #        @return None
-    #        @note: Prints session instructions, prompts for ZIP export,
-    #        initializes the step evaluator and VAD audio transcriber,
-    #        collects speech, and finalizes evaluation outputs.
+    #        @note: Coordinates session prompts, speech capture, and outputs.
     # - ************************************************* */
     def run(self) -> None:
         print("==================================================")
@@ -1470,12 +1404,14 @@ class SkillsAssessmentEngine:
 
         enable_zip_export = self._prompt_zip_export()
 
-        step_evaluator = ProcedureStepEvaluator(self.procedure_steps)
+        step_evaluator = ProcedureStepEvaluator(self.procedure_steps, debug=True)
         audio_transcriber = VADAudioTranscriber(
             sample_rate=16000,
-            silence_duration_ms=800,
+            silence_duration_ms=700,
             initial_prompt=NURSING_INITIAL_PROMPT,
+            model_size="base",
             max_buffer_seconds=12.0,
+            debug=True,
         )
 
         if self.procedure_steps:
@@ -1493,14 +1429,10 @@ class SkillsAssessmentEngine:
 # /* *************************************************
 #        RESOLVE CONFIG PATH
 #
-#        @param target_config (str): Path or filename of a rubric JSON file.
-#        @return Optional[Path]: Resolved path to an existing file if found
-#                safely; otherwise None.
-#        @note: Security Safeguard: Avoids slow, broad recursive directory
-#        scans (`rglob`). Checks an explicit existing file path first, then
-#        looks strictly inside `configs/` under the current working directory
-#        and script directory, verifying `candidate.parent == configs_dir` to
-#        prevent directory traversal or unintended symlink escapes.
+#        @param target_config (str): Path or filename of rubric JSON.
+#        @return Optional[Path]: Resolved file path inside allowed paths.
+#        @note: Checks explicit path first, then `configs/` under CWD and
+#        script directory without broad recursive scans.
 # - ************************************************* */
 def resolve_config_path(target_config: str) -> Optional[Path]:
     """Resolves a JSON rubric path safely from an explicit path or within local configs/."""
@@ -1529,10 +1461,8 @@ def resolve_config_path(target_config: str) -> Optional[Path]:
 # /* *************************************************
 #        LIST AVAILABLE CONFIG NAMES (INTERNAL HELPER)
 #
-#        @return List[str]: Up to 10 `.json` filenames found directly inside
-#                the current working directory's `configs/` folder.
-#        @note: Helps users troubleshoot missing config arguments without
-#        recursively scanning unrelated directories across the filesystem.
+#        @return List[str]: Up to 10 `.json` filenames in `./configs`.
+#        @note: Lists local rubric filenames for error messages.
 # - ************************************************* */
 def _list_available_config_names() -> List[str]:
     """Returns up to 10 available JSON filenames in local configs/ without full recursion."""
@@ -1545,12 +1475,8 @@ def _list_available_config_names() -> List[str]:
 # /* *************************************************
 #        MAIN CLI ENTRY POINT
 #
-#        @return int (via sys.exit): Exits with status 1 on missing or
-#                invalid config files/rubrics; runs engine until completion.
-#        @note: Parses `-c` / `--config` or a positional config path, loads
-#        and parses JSON safely (`OSError` and `json.JSONDecodeError`),
-#        confirms non-empty procedure steps and keyword lists, and starts
-#        `SkillsAssessmentEngine.run()`.
+#        @return int (via sys.exit): Exits with status 1 on config error.
+#        @note: Parses CLI arguments, validates rubric JSON, and runs engine.
 # - ************************************************* */
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="786 Clinical Skills Assessment Engine")
@@ -1608,3 +1534,4 @@ if __name__ == "__main__":
         sys.exit(1)
 
     engine.run()
+
